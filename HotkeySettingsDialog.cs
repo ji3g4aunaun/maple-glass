@@ -7,8 +7,6 @@ internal sealed class HotkeySettingsDialog : Form
     private readonly Dictionary<string, string> _bindings;
     private readonly Dictionary<string, PillButton> _captureButtons = [];
     private readonly Dictionary<string, Label> _statusLabels = [];
-    private readonly Font _keyFont = new("Consolas", 9f, FontStyle.Bold);
-    private readonly Font _smallFont = new("Microsoft JhengHei UI", 8.2f);
     private readonly Label _hintLabel;
     private string? _capturingActionId;
 
@@ -36,7 +34,7 @@ internal sealed class HotkeySettingsDialog : Form
         ClientSize = new Size(548, 354);
         BackColor = UiTheme.BgBase;
         ForeColor = UiTheme.TextPrimary;
-        Font = new Font("Microsoft JhengHei UI", 9f);
+        Font = UiTheme.FontDialog;
 
         var cardFrame = new Panel
         {
@@ -77,7 +75,7 @@ internal sealed class HotkeySettingsDialog : Form
                 HoverColor = UiTheme.BgHover,
                 BorderColor = UiTheme.BorderSubtle,
                 ForeColor = UiTheme.TextPrimary,
-                Font = _keyFont
+                Font = UiTheme.FontMonoBold
             };
             btnCapture.Click += (_, _) => BeginCapture(id);
 
@@ -91,7 +89,7 @@ internal sealed class HotkeySettingsDialog : Form
                 HoverColor = UiTheme.BgHover,
                 BorderColor = UiTheme.BorderSubtle,
                 ForeColor = UiTheme.TextSecondary,
-                Font = _smallFont
+                Font = UiTheme.FontSmall
             };
             btnClear.Click += (_, _) => SetBinding(id, "None", "已停用", UiTheme.TextMuted);
 
@@ -106,7 +104,7 @@ internal sealed class HotkeySettingsDialog : Form
                     : initialStatus.Contains("衝突") ? UiTheme.AccentRed
                     : initialStatus.Contains("停用") ? UiTheme.TextMuted
                     : UiTheme.AccentGreen,
-                Font = _smallFont,
+                Font = UiTheme.FontSmall,
                 TextAlign = ContentAlignment.MiddleLeft
             };
 
@@ -122,7 +120,7 @@ internal sealed class HotkeySettingsDialog : Form
             Location = new Point(16, 274),
             Size = new Size(516, 24),
             ForeColor = UiTheme.TextSecondary,
-            Font = new Font("Microsoft JhengHei UI", 8.3f)
+            Font = UiTheme.FontSmall
         };
 
         var btnReset = new PillButton
@@ -220,16 +218,6 @@ internal sealed class HotkeySettingsDialog : Form
         SetBinding(targetId, formatted, "✓ 可用", UiTheme.AccentGreen);
         SetHint($"已設定為 {formatted}（實測可正常註冊）。", UiTheme.AccentGreen);
         return true;
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing)
-        {
-            _keyFont.Dispose();
-            _smallFont.Dispose();
-        }
-        base.Dispose(disposing);
     }
 
     private void BeginCapture(string actionId)

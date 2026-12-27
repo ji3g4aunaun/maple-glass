@@ -24,7 +24,7 @@ internal sealed class LockBadgeForm : Form
         BackColor = UiTheme.BorderSubtle;
         Padding = new Padding(1);
         ClientSize = new Size(116, 28);
-        Font = new Font("Microsoft JhengHei UI", 8f, FontStyle.Bold);
+        Font = UiTheme.FontBadge;
 
         var inner = new Panel
         {

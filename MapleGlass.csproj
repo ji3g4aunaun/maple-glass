@@ -10,18 +10,52 @@
     <AssemblyName>MapleGlass</AssemblyName>
     <RootNamespace>MapleGlass</RootNamespace>
     <ApplicationIcon>assets\app.ico</ApplicationIcon>
-    <Version>1.1.0</Version>
+    <Version>1.2.0</Version>
     <Product>MapleGlass</Product>
     <Description>Minimalist always-on-top translucent web player, e-book reader, and skill timer overlay for MapleStory and Windows games.</Description>
     <Authors>Aun</Authors>
+
+    <!-- Space & startup optimizations (keep WinForms & WebView2 COM intact via partial trim) -->
+    <SatelliteResourceLanguages>zh-Hant;en</SatelliteResourceLanguages>
+    <AllowedReferenceRelatedFileExtensions>none</AllowedReferenceRelatedFileExtensions>
+    <EnableUnsafeBinaryFormatterSerialization>false</EnableUnsafeBinaryFormatterSerialization>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>full</TrimMode>
+    <_SuppressWinFormsTrimError>true</_SuppressWinFormsTrimError>
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+    <DebuggerSupport>false</DebuggerSupport>
+    <EventSourceSupport>false</EventSourceSupport>
+    <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+    <MetadataUpdaterSupport>false</MetadataUpdaterSupport>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
 
   <ItemGroup>
     <EmbeddedResource Include="assets\app.ico" LogicalName="MapleGlass.app.ico" />
+    <TrimmerRootAssembly Include="Microsoft.Web.WebView2.Core" />
+    <TrimmerRootAssembly Include="Microsoft.Web.WebView2.WinForms" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4443.33" />
   </ItemGroup>
+
+  <Target Name="StripUnusedPublishFiles" AfterTargets="Publish">
+    <ItemGroup>
+      <_UnusedPublishFiles Include="$(PublishDir)Microsoft.Web.WebView2.Wpf.*" />
+      <_UnusedPublishFiles Include="$(PublishDir)createdump.exe" />
+      <_UnusedPublishFiles Include="$(PublishDir)Microsoft.DiaSymReader.Native.amd64.dll" />
+      <_UnusedPublishFiles Include="$(PublishDir)mscordaccore*.dll" />
+      <_UnusedPublishFiles Include="$(PublishDir)mscordbi.dll" />
+      <_UnusedPublishFiles Include="$(PublishDir)clretwrc.dll" />
+      <_UnusedPublishFiles Include="$(PublishDir)*.xml" />
+    </ItemGroup>
+    <Delete Files="@(_UnusedPublishFiles)" />
+  </Target>
 
 </Project>

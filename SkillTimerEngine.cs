@@ -14,6 +14,8 @@ public sealed class SkillTimerState
         Config = config;
         RemainingSeconds = Math.Clamp(config.DurationSeconds, 5, 86400);
     }
+
+    public int DisplaySeconds => RemainingSeconds <= 0 ? 0 : (int)Math.Ceiling(RemainingSeconds);
 }
 
 public sealed class SkillTimerEngine
@@ -21,7 +23,11 @@ public sealed class SkillTimerEngine
     public const double AlertDurationSeconds = 5.0;
     public const double PreWarningSeconds = 5.0;
 
+    // Pre-cached formatted MM:SS strings for 0..3599s (populated lazily) -> 0 allocations in hot tick loops.
+    private static readonly string?[] FormattedUnderHourCache = new string?[3600];
+
     private readonly List<SkillTimerState> _states = [];
+    private readonly List<string> _expiredBuffer = [];
     public IReadOnlyList<SkillTimerState> States => _states;
 
     public SkillTimerEngine(IEnumerable<SkillTimerConfig> configs)
@@ -39,18 +45,49 @@ public sealed class SkillTimerEngine
         }
     }
 
-    public bool IsAnyRunning => _states.Any(s => s.IsRunning);
-    public bool IsAnyAlerting => _states.Any(s => s.AlertSecondsLeft > 0);
-    public bool IsAnyWarning => _states.Any(s => s.IsRunning && s.RemainingSeconds > 0 && s.RemainingSeconds <= PreWarningSeconds);
+    public bool IsAnyRunning
+    {
+        get
+        {
+            for (int i = 0; i < _states.Count; i++)
+                if (_states[i].IsRunning) return true;
+            return false;
+        }
+    }
+
+    public bool IsAnyAlerting
+    {
+        get
+        {
+            for (int i = 0; i < _states.Count; i++)
+                if (_states[i].AlertSecondsLeft > 0) return true;
+            return false;
+        }
+    }
+
+    public bool IsAnyWarning
+    {
+        get
+        {
+            for (int i = 0; i < _states.Count; i++)
+            {
+                SkillTimerState s = _states[i];
+                if (s.IsRunning && s.RemainingSeconds > 0 && s.RemainingSeconds <= PreWarningSeconds)
+                    return true;
+            }
+            return false;
+        }
+    }
 
     public IReadOnlyList<string> Tick(double deltaSeconds)
     {
-        if (deltaSeconds <= 0)
-            return [];
+        if (deltaSeconds <= 0 || _states.Count == 0)
+            return Array.Empty<string>();
 
-        List<string>? expired = null;
-        foreach (SkillTimerState state in _states)
+        _expiredBuffer.Clear();
+        for (int i = 0; i < _states.Count; i++)
         {
+            SkillTimerState state = _states[i];
             if (state.AlertSecondsLeft > 0)
                 state.AlertSecondsLeft = Math.Max(0, state.AlertSecondsLeft - deltaSeconds);
 
@@ -60,8 +97,7 @@ public sealed class SkillTimerEngine
             state.RemainingSeconds -= deltaSeconds;
             if (state.RemainingSeconds <= 0)
             {
-                expired ??= [];
-                expired.Add(state.Config.Name);
+                _expiredBuffer.Add(state.Config.Name);
                 state.AlertSecondsLeft = AlertDurationSeconds;
 
                 if (state.Config.AutoLoop)
@@ -76,12 +112,12 @@ public sealed class SkillTimerEngine
             }
         }
 
-        return (IReadOnlyList<string>?)expired ?? [];
+        return _expiredBuffer.Count == 0 ? Array.Empty<string>() : _expiredBuffer;
     }
 
     public void StartOrReset(int index)
     {
-        if (index < 0 || index >= _states.Count)
+        if ((uint)index >= (uint)_states.Count)
             return;
 
         SkillTimerState s = _states[index];
@@ -92,7 +128,7 @@ public sealed class SkillTimerEngine
 
     public void TogglePause(int index)
     {
-        if (index < 0 || index >= _states.Count)
+        if ((uint)index >= (uint)_states.Count)
             return;
 
         SkillTimerState s = _states[index];
@@ -107,8 +143,9 @@ public sealed class SkillTimerEngine
             return false;
 
         bool shouldStart = !IsAnyRunning;
-        foreach (SkillTimerState s in _states)
+        for (int i = 0; i < _states.Count; i++)
         {
+            SkillTimerState s = _states[i];
             if (shouldStart && s.RemainingSeconds <= 0)
                 s.RemainingSeconds = s.Config.DurationSeconds;
             s.IsRunning = shouldStart;
@@ -118,8 +155,9 @@ public sealed class SkillTimerEngine
 
     public void ResetAll()
     {
-        foreach (SkillTimerState s in _states)
+        for (int i = 0; i < _states.Count; i++)
         {
+            SkillTimerState s = _states[i];
             s.RemainingSeconds = s.Config.DurationSeconds;
             s.AlertSecondsLeft = 0;
             s.IsRunning = false;
@@ -129,12 +167,38 @@ public sealed class SkillTimerEngine
     public static string FormatTime(double seconds)
     {
         int total = seconds <= 0 ? 0 : (int)Math.Ceiling(seconds);
+        return FormatSeconds(total);
+    }
+
+    public static string FormatSeconds(int total)
+    {
+        if (total < 0)
+            total = 0;
+
+        if (total < FormattedUnderHourCache.Length)
+        {
+            string? cached = FormattedUnderHourCache[total];
+            if (cached is not null)
+                return cached;
+
+            int m = total / 60;
+            int s = total % 60;
+            string formatted = string.Create(5, (m, s), static (span, v) =>
+            {
+                span[0] = (char)('0' + v.m / 10);
+                span[1] = (char)('0' + v.m % 10);
+                span[2] = ':';
+                span[3] = (char)('0' + v.s / 10);
+                span[4] = (char)('0' + v.s % 10);
+            });
+            FormattedUnderHourCache[total] = formatted;
+            return formatted;
+        }
+
         int hours = total / 3600;
         int minutes = (total % 3600) / 60;
         int secs = total % 60;
-        return hours > 0
-            ? $"{hours}:{minutes:D2}:{secs:D2}"
-            : $"{minutes:D2}:{secs:D2}";
+        return $"{hours}:{minutes:D2}:{secs:D2}";
     }
 }
 
@@ -153,7 +217,8 @@ internal static class ChimePlayer
         int dataBytes = totalSamples * 2;
         double gain = AppSettings.ClampVolume(volumePercent) / 100.0 * 0.55;
 
-        using var ms = new MemoryStream(44 + dataBytes);
+        byte[] buffer = new byte[44 + dataBytes];
+        using var ms = new MemoryStream(buffer, writable: true);
         using var bw = new BinaryWriter(ms);
 
         bw.Write("RIFF"u8);
@@ -171,20 +236,21 @@ internal static class ChimePlayer
         bw.Write(dataBytes);
 
         WriteTone(bw, sampleRate, noteSamples, 880.0, gain);
-        for (int i = 0; i < gapSamples; i++) bw.Write((short)0);
+        ms.Seek(gapSamples * 2, SeekOrigin.Current); // buffer is already zero-initialized
         WriteTone(bw, sampleRate, noteSamples, 1174.66, gain);
 
-        return ms.ToArray();
+        return buffer;
     }
 
     private static void WriteTone(BinaryWriter bw, int sampleRate, int count, double freqHz, double gain)
     {
+        double phaseStep = 2.0 * Math.PI * freqHz / sampleRate;
+        double envStep = Math.PI / count;
+        double scale = gain * short.MaxValue;
         for (int i = 0; i < count; i++)
         {
-            double t = (double)i / sampleRate;
-            double env = Math.Sin(Math.PI * i / count); // smooth envelope avoids clicks
-            double sample = Math.Sin(2.0 * Math.PI * freqHz * t) * env * gain;
-            bw.Write((short)(sample * short.MaxValue));
+            double sample = Math.Sin(i * phaseStep) * Math.Sin(i * envStep) * scale;
+            bw.Write((short)sample);
         }
     }
 
@@ -207,14 +273,11 @@ internal static class ChimePlayer
 
         try
         {
-            var stream = new MemoryStream(wav, writable: false);
-            var player = new SoundPlayer(stream);
-            // shortcut: plays fire-and-forget on threadpool; fine for rare timer chimes
             Task.Run(() =>
             {
-                using (stream)
-                using (player)
-                    player.PlaySync();
+                using var stream = new MemoryStream(wav, writable: false);
+                using var player = new SoundPlayer(stream);
+                player.PlaySync();
             });
         }
         catch

@@ -74,7 +74,7 @@
 dotnet build -c Release
 .\bin\Release\net10.0-windows\MapleGlass.exe --self-check
 
-# 發佈獨立執行檔並打包 Windows 安裝程式 (dist\MapleGlass-Setup-1.1.0.exe)
+# 發佈獨立執行檔並打包 Windows 安裝程式 (dist\MapleGlass-Setup-1.2.0.exe)
 dotnet publish -c Release -r win-x64 --self-contained true -o publish\win-x64
 iscc installer\MapleGlass.iss
 ```

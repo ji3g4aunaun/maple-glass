@@ -14,6 +14,8 @@ internal static class Program
     {
         if (args.Length > 0 && args[0].Equals("--self-check", StringComparison.OrdinalIgnoreCase))
             return RunSelfCheck();
+        if (args.Length > 0 && args[0].Equals("--verify-webview", StringComparison.OrdinalIgnoreCase))
+            return RunWebViewCheck();
 
         if (!AcquireSingleInstanceMutex())
         {
@@ -180,6 +182,14 @@ internal static class Program
             Assert(HotkeySpec.TryParse("None", out HotkeySpec hkNone) && hkNone.IsEmpty, "None disables binding");
             Assert(HotkeySpec.FromKeyData(Keys.Control | Keys.Alt | Keys.L).ToDisplayString() == "Ctrl+Alt+L", "FromKeyData capture");
 
+            // 11. Full UI form & dialog construction smoke check (verifies TrimMode=full safety)
+            using (var main = new OverlayForm())
+                Assert(main.MinimumSize.Width >= 400, "OverlayForm constructed under trimming");
+            using (var dlg1 = new TimerEditorDialog(AppSettings.CreateDefaultTimers(), 70))
+                Assert(dlg1.ResultTimers.Count == 4, "TimerEditorDialog constructed");
+            using (var dlg2 = new HotkeySettingsDialog(HotkeyCatalog.CreateDefaults(), new Dictionary<string, string>()))
+                Assert(dlg2.ResultBindings.Count == HotkeyCatalog.Actions.Count, "HotkeySettingsDialog constructed");
+
             Console.WriteLine("SELF-CHECK PASSED");
             return 0;
         }
@@ -187,6 +197,37 @@ internal static class Program
         {
             Console.Error.WriteLine($"SELF-CHECK FAILED: {ex.Message}");
             return 1;
+        }
+    }
+
+    private static int RunWebViewCheck()
+    {
+        string tempUdf = Path.Combine(Path.GetTempPath(), "MapleGlass_WvCheck_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            ApplicationConfiguration.Initialize();
+            using var form = new OverlayForm();
+            _ = form.Handle; // exercises Win32 DWM, hotkeys, overlay style, and full child control hierarchy
+            var opts = new Microsoft.Web.WebView2.Core.CoreWebView2EnvironmentOptions
+            {
+                AdditionalBrowserArguments = "--enable-encrypted-media --enable-widevine --disable-background-networking"
+            };
+            var env = Microsoft.Web.WebView2.Core.CoreWebView2Environment
+                .CreateAsync(null, tempUdf, opts)
+                .GetAwaiter()
+                .GetResult();
+            Assert(env is not null && !string.IsNullOrEmpty(env.BrowserVersionString), "WebView2 environment created");
+            Console.WriteLine($"WEBVIEW_OK version={env!.BrowserVersionString}");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"WEBVIEW_FAILED: {ex}");
+            return 1;
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempUdf)) Directory.Delete(tempUdf, true); } catch { }
         }
     }
 
@@ -204,8 +245,10 @@ internal static class Program
             OpenedEbook txtBook = EbookReader.OpenBook(txtPath, cacheDir);
             Assert(txtBook.Chapters.Count == 2, "TXT split into 2 chapters");
             Assert(txtBook.Chapters[0].Title == "第一章 初始村", "TXT chapter 1 heading");
-            Assert(File.Exists(Path.Combine(txtBook.ServeFolder, txtBook.EntryRelativePath)), "TXT reader.html created");
-            string ch1Html = File.ReadAllText(Path.Combine(txtBook.ServeFolder, txtBook.Chapters[0].RelativePath));
+            Assert(!Directory.Exists(cacheDir), "TXT reader writes zero disk cache");
+            Assert(txtBook.TryReadResource(txtBook.EntryRelativePath, out byte[] txtShell, out _) && txtShell.Length > 500, "TXT reader shell served");
+            Assert(txtBook.TryReadResource(txtBook.Chapters[0].RelativePath, out byte[] ch1Bytes, out _), "TXT chapter 1 served");
+            string ch1Html = Encoding.UTF8.GetString(ch1Bytes);
             Assert(!ch1Html.Contains("<script>") && ch1Html.Contains("&lt;script&gt;"), "TXT HTML escaped");
 
             // B. Synthetic valid EPUB parsing (container.xml + content.opf + toc.ncx)
@@ -224,7 +267,11 @@ internal static class Program
             OpenedEbook epubBook = EbookReader.OpenBook(epubPath, cacheDir);
             Assert(epubBook.Title == "楓谷測試書", "EPUB title extracted");
             Assert(epubBook.Chapters.Count == 2 && epubBook.Chapters[0].Title == "序章", "EPUB TOC & spine parsed");
-            Assert(File.Exists(Path.Combine(epubBook.ServeFolder, epubBook.EntryRelativePath)), "EPUB reader.html created");
+            Assert(!Directory.Exists(cacheDir), "EPUB reader writes zero disk cache");
+            Assert(epubBook.TryReadResource(epubBook.Chapters[0].RelativePath, out byte[] epubCh1, out string mime) &&
+                   mime.StartsWith("text/html") && Encoding.UTF8.GetString(epubCh1).Contains("Hello 1"),
+                   "EPUB chapter served directly from archive");
+            Assert(!epubBook.TryReadResource("../secret.txt", out _, out _), "EPUB resource traversal rejected");
 
             // C. Zip-Slip traversal rejected
             string evilEpub = Path.Combine(tempRoot, "evil.epub");

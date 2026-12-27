@@ -1,26 +1,166 @@
+using System.Buffers;
 using System.IO.Compression;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using System.Xml.Linq;
 
 namespace MapleGlass;
 
 public sealed record EbookChapter(string Title, string RelativePath);
 
-public sealed record OpenedEbook(
-    string BookId,
-    string Title,
-    string Format,
-    string ServeFolder,
-    string EntryRelativePath,
-    IReadOnlyList<EbookChapter> Chapters);
+internal readonly record struct TextChapterSpan(string Title, long ByteOffset, int ByteLength);
+
+public sealed class OpenedEbook
+{
+    public string BookId { get; }
+    public string Title { get; }
+    public string Format { get; }
+    public string SourcePath { get; }
+    public string EntryRelativePath { get; }
+    public IReadOnlyList<EbookChapter> Chapters { get; }
+
+    private readonly byte[] _readerHtmlBytes;
+    private readonly Dictionary<string, string>? _epubEntryMap;
+    private readonly List<TextChapterSpan>? _textSpans;
+    private readonly Encoding? _textEncoding;
+    private readonly bool _isMarkdown;
+
+    internal OpenedEbook(
+        string bookId,
+        string title,
+        string format,
+        string sourcePath,
+        string entryRelativePath,
+        IReadOnlyList<EbookChapter> chapters,
+        byte[] readerHtmlBytes,
+        Dictionary<string, string>? epubEntryMap = null,
+        List<TextChapterSpan>? textSpans = null,
+        Encoding? textEncoding = null,
+        bool isMarkdown = false)
+    {
+        BookId = bookId;
+        Title = title;
+        Format = format;
+        SourcePath = sourcePath;
+        EntryRelativePath = entryRelativePath;
+        Chapters = chapters;
+        _readerHtmlBytes = readerHtmlBytes;
+        _epubEntryMap = epubEntryMap;
+        _textSpans = textSpans;
+        _textEncoding = textEncoding;
+        _isMarkdown = isMarkdown;
+    }
+
+    /// <summary>
+    /// Reads a virtual book resource on demand directly from the source archive or indexed byte range,
+    /// using zero disk cache and holding no persistent OS file handles.
+    /// </summary>
+    public bool TryReadResource(string relativePath, out byte[] bytes, out string contentType)
+    {
+        bytes = Array.Empty<byte>();
+        contentType = "application/octet-stream";
+
+        string clean = Uri.UnescapeDataString(relativePath.Split('?', '#')[0]).TrimStart('/');
+        if (clean.Length == 0 || clean.Equals(EntryRelativePath, StringComparison.OrdinalIgnoreCase))
+        {
+            bytes = _readerHtmlBytes;
+            contentType = "text/html; charset=utf-8";
+            return true;
+        }
+
+        if (!EbookReader.TryNormalizeArchivePath(clean, out string normalized))
+            return false;
+
+        if (_epubEntryMap is not null)
+        {
+            if (!_epubEntryMap.TryGetValue(normalized, out string? actualEntry))
+                return false;
+
+            using var fs = new FileStream(SourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var zip = new ZipArchive(fs, ZipArchiveMode.Read);
+            ZipArchiveEntry? entry = zip.GetEntry(actualEntry);
+            if (entry is null)
+                return false;
+
+            using Stream src = entry.Open();
+            int capacity = entry.Length is > 0 and <= int.MaxValue ? (int)entry.Length : 4096;
+            using var ms = new MemoryStream(capacity);
+            src.CopyTo(ms);
+            bytes = ms.ToArray();
+            contentType = GetMimeType(normalized);
+            return true;
+        }
+
+        if (_textSpans is not null && _textEncoding is not null &&
+            normalized.StartsWith("ch_", StringComparison.OrdinalIgnoreCase) &&
+            normalized.EndsWith(".html", StringComparison.OrdinalIgnoreCase) &&
+            int.TryParse(normalized.AsSpan(3, normalized.Length - 8), out int oneBased) &&
+            oneBased >= 1 && oneBased <= _textSpans.Count)
+        {
+            TextChapterSpan span = _textSpans[oneBased - 1];
+            string chapterText = ReadSpanText(SourcePath, span.ByteOffset, span.ByteLength, _textEncoding);
+            string html = EbookReader.BuildChapterHtml(span.Title, chapterText, _isMarkdown);
+            bytes = Encoding.UTF8.GetBytes(html);
+            contentType = "text/html; charset=utf-8";
+            return true;
+        }
+
+        return false;
+    }
+
+    private static string ReadSpanText(string path, long offset, int length, Encoding encoding)
+    {
+        if (length <= 0)
+            return string.Empty;
+
+        byte[] rented = ArrayPool<byte>.Shared.Rent(length);
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            fs.Seek(offset, SeekOrigin.Begin);
+            int readTotal = 0;
+            while (readTotal < length)
+            {
+                int n = fs.Read(rented, readTotal, length - readTotal);
+                if (n <= 0) break;
+                readTotal += n;
+            }
+            return encoding.GetString(rented, 0, readTotal);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private static string GetMimeType(string path) => Path.GetExtension(path).ToLowerInvariant() switch
+    {
+        ".xhtml" or ".html" or ".htm" => "text/html; charset=utf-8",
+        ".css" => "text/css; charset=utf-8",
+        ".js" => "application/javascript; charset=utf-8",
+        ".svg" => "image/svg+xml",
+        ".png" => "image/png",
+        ".jpg" or ".jpeg" => "image/jpeg",
+        ".webp" => "image/webp",
+        ".gif" => "image/gif",
+        ".woff2" => "font/woff2",
+        ".woff" => "font/woff",
+        ".ttf" => "font/ttf",
+        ".otf" => "font/otf",
+        ".xml" or ".ncx" or ".opf" => "application/xml; charset=utf-8",
+        _ => "application/octet-stream"
+    };
+}
 
 public static partial class EbookReader
 {
     public const string VirtualHostName = "ebook.local";
+
+    private const int MaxCachedBooks = 8;
+    private static readonly object CacheLock = new();
+    private static readonly LinkedList<(string BookId, OpenedEbook Book)> BookCache = new();
 
     private static readonly HashSet<string> SupportedExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -30,6 +170,31 @@ public static partial class EbookReader
     [GeneratedRegex(@"^(第[零一二三四五六七八九十百千萬兩0-9]{1,8}[章回節卷部篇集].{0,40}|Chapter\s+\d+.{0,40}|#{1,3}\s+.{1,60})$", RegexOptions.IgnoreCase)]
     private static partial Regex ChapterHeadingRegex();
 
+    // Lightweight compiled XML extractors avoid loading System.Private.Xml.dll (~7.4 MB) just to read 3 tiny EPUB manifests.
+    [GeneratedRegex(@"<(?:[A-Za-z0-9_-]+:)?rootfile\b[^>]*\bfull-path\s*=\s*(?:""([^""]+)""|'([^']+)')", RegexOptions.IgnoreCase)]
+    private static partial Regex RootfilePathRegex();
+
+    [GeneratedRegex(@"<(?:[A-Za-z0-9_-]+:)?title\b[^>]*>([^<]+)</(?:[A-Za-z0-9_-]+:)?title>", RegexOptions.IgnoreCase)]
+    private static partial Regex OpfTitleRegex();
+
+    [GeneratedRegex(@"<(?:[A-Za-z0-9_-]+:)?item\b([^>]+?)/?>", RegexOptions.IgnoreCase)]
+    private static partial Regex OpfItemTagRegex();
+
+    [GeneratedRegex(@"<(?:[A-Za-z0-9_-]+:)?itemref\b[^>]*\bidref\s*=\s*(?:""([^""]+)""|'([^']+)')", RegexOptions.IgnoreCase)]
+    private static partial Regex OpfItemRefRegex();
+
+    [GeneratedRegex(@"\b([A-Za-z0-9_-]+)\s*=\s*(?:""([^""]*)""|'([^']*)')", RegexOptions.IgnoreCase)]
+    private static partial Regex XmlAttrRegex();
+
+    [GeneratedRegex(@"<(?:[A-Za-z0-9_-]+:)?a\b[^>]*\bhref\s*=\s*(?:""([^""]+)""|'([^']+)')[^>]*>(.*?)</(?:[A-Za-z0-9_-]+:)?a>", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex NavLinkRegex();
+
+    [GeneratedRegex(@"<(?:[A-Za-z0-9_-]+:)?navPoint\b[^>]*>.*?<(?:[A-Za-z0-9_-]+:)?text\b[^>]*>(.*?)</(?:[A-Za-z0-9_-]+:)?text>.*?<(?:[A-Za-z0-9_-]+:)?content\b[^>]*\bsrc\s*=\s*(?:""([^""]+)""|'([^']+)')", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex NcxNavPointRegex();
+
+    [GeneratedRegex(@"<[^>]+>")]
+    private static partial Regex StripHtmlTagsRegex();
+
     public static bool IsEbookFile(string? path)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -38,14 +203,7 @@ public static partial class EbookReader
         return SupportedExtensions.Contains(ext);
     }
 
-    public static bool IsPdfFile(string? path) =>
-        !string.IsNullOrWhiteSpace(path) &&
-        Path.GetExtension(path.Trim().Trim('"')).Equals(".pdf", StringComparison.OrdinalIgnoreCase);
-
-    public static string DefaultCacheRoot =>
-        Path.Combine(AppSettings.AppDataDirectory, "Ebooks");
-
-    public static OpenedEbook OpenBook(string filePath, string? cacheRoot = null)
+    public static OpenedEbook OpenBook(string filePath, string? _unusedCacheRoot = null)
     {
         string fullPath = Path.GetFullPath(filePath.Trim().Trim('"'));
         if (!File.Exists(fullPath))
@@ -55,300 +213,481 @@ public static partial class EbookReader
         if (!SupportedExtensions.Contains(ext))
             throw new NotSupportedException($"不支援的電子書格式：{ext}");
 
-        string root = cacheRoot ?? DefaultCacheRoot;
         string bookId = ComputeBookId(fullPath);
 
-        return ext switch
+        lock (CacheLock)
         {
-            ".epub" => OpenEpub(fullPath, bookId, root),
-            ".txt" or ".md" => OpenTextOrMarkdown(fullPath, bookId, ext, root),
+            for (var node = BookCache.First; node is not null; node = node.Next)
+            {
+                if (node.Value.BookId == bookId)
+                {
+                    BookCache.Remove(node);
+                    BookCache.AddFirst(node);
+                    return node.Value.Book;
+                }
+            }
+        }
+
+        OpenedEbook opened = ext switch
+        {
+            ".epub" => OpenEpub(fullPath, bookId),
+            ".txt" or ".md" => OpenTextOrMarkdown(fullPath, bookId, ext),
             ".pdf" => new OpenedEbook(
                 bookId,
                 Path.GetFileNameWithoutExtension(fullPath),
                 "pdf",
-                Path.GetDirectoryName(fullPath) ?? root,
+                fullPath,
                 Path.GetFileName(fullPath),
-                []),
+                [],
+                Array.Empty<byte>()),
             _ => throw new NotSupportedException($"不支援的電子書格式：{ext}")
         };
-    }
 
-    private static OpenedEbook OpenEpub(string epubPath, string bookId, string cacheRoot)
-    {
-        string bookDir = Path.Combine(cacheRoot, bookId);
-        if (Directory.Exists(bookDir))
-            Directory.Delete(bookDir, recursive: true);
-        Directory.CreateDirectory(bookDir);
-
-        string bookDirFull = Path.GetFullPath(bookDir);
-        if (!bookDirFull.EndsWith(Path.DirectorySeparatorChar))
-            bookDirFull += Path.DirectorySeparatorChar;
-
-        using (ZipArchive archive = ZipFile.OpenRead(epubPath))
+        lock (CacheLock)
         {
-            foreach (ZipArchiveEntry entry in archive.Entries)
-            {
-                if (string.IsNullOrEmpty(entry.Name))
-                    continue;
-
-                string destPath = Path.GetFullPath(Path.Combine(bookDirFull, entry.FullName));
-                // Guard against Zip-Slip path traversal in untrusted EPUB archives.
-                if (!destPath.StartsWith(bookDirFull, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException($"EPUB 內含非法路徑：{entry.FullName}");
-
-                string? destDir = Path.GetDirectoryName(destPath);
-                if (!string.IsNullOrEmpty(destDir))
-                    Directory.CreateDirectory(destDir);
-
-                entry.ExtractToFile(destPath, overwrite: true);
-            }
+            BookCache.AddFirst((bookId, opened));
+            while (BookCache.Count > MaxCachedBooks)
+                BookCache.RemoveLast();
         }
 
-        string containerPath = Path.Combine(bookDir, "META-INF", "container.xml");
-        if (!File.Exists(containerPath))
+        return opened;
+    }
+
+    private static OpenedEbook OpenEpub(string epubPath, string bookId)
+    {
+        using var fs = new FileStream(epubPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var archive = new ZipArchive(fs, ZipArchiveMode.Read);
+
+        var entryMap = new Dictionary<string, string>(archive.Entries.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (ZipArchiveEntry entry in archive.Entries)
+        {
+            if (string.IsNullOrEmpty(entry.Name))
+                continue;
+
+            // Validate every entry against path traversal (Zip-Slip) upfront.
+            if (!TryNormalizeArchivePath(entry.FullName, out string norm))
+                throw new InvalidDataException($"EPUB 內含非法路徑：{entry.FullName}");
+
+            if (norm.StartsWith("__MACOSX/", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            entryMap[norm] = entry.FullName;
+        }
+
+        if (!entryMap.TryGetValue("META-INF/container.xml", out string? containerEntryName))
             throw new InvalidDataException("EPUB 缺少 META-INF/container.xml。");
 
-        XDocument containerDoc = XDocument.Load(containerPath);
-        string? opfRel = containerDoc
-            .Descendants()
-            .FirstOrDefault(e => e.Name.LocalName == "rootfile")
-            ?.Attribute("full-path")?.Value;
+        string containerXml = ReadEntryText(archive.GetEntry(containerEntryName)!);
+        Match rfMatch = RootfilePathRegex().Match(containerXml);
+        string? opfRel = rfMatch.Success
+            ? WebUtility.HtmlDecode(rfMatch.Groups[1].Success ? rfMatch.Groups[1].Value : rfMatch.Groups[2].Value)
+            : null;
 
-        if (string.IsNullOrWhiteSpace(opfRel))
-            throw new InvalidDataException("無法從 container.xml 找到 OPF 路徑。");
-
-        string opfPath = Path.GetFullPath(Path.Combine(bookDirFull, opfRel));
-        if (!opfPath.StartsWith(bookDirFull, StringComparison.OrdinalIgnoreCase) || !File.Exists(opfPath))
+        if (string.IsNullOrWhiteSpace(opfRel) ||
+            !TryNormalizeArchivePath(opfRel, out string opfNorm) ||
+            !entryMap.TryGetValue(opfNorm, out string? opfEntryName))
             throw new InvalidDataException("OPF 檔案路徑無效或不存在。");
 
-        string opfDir = Path.GetDirectoryName(opfPath) ?? bookDir;
-        XDocument opfDoc = XDocument.Load(opfPath);
+        string opfDir = GetArchiveDirectory(opfNorm);
+        string opfXml = ReadEntryText(archive.GetEntry(opfEntryName)!);
 
-        string title = opfDoc.Descendants()
-            .FirstOrDefault(e => e.Name.LocalName == "title")?.Value?.Trim()
-            ?? Path.GetFileNameWithoutExtension(epubPath);
+        Match titleMatch = OpfTitleRegex().Match(opfXml);
+        string title = titleMatch.Success ? WebUtility.HtmlDecode(titleMatch.Groups[1].Value).Trim() : "";
         if (string.IsNullOrWhiteSpace(title))
             title = Path.GetFileNameWithoutExtension(epubPath);
 
-        Dictionary<string, (string Href, string MediaType, string Properties)> manifest = new(StringComparer.OrdinalIgnoreCase);
-        foreach (XElement item in opfDoc.Descendants().Where(e => e.Name.LocalName == "item"))
+        var manifest = new Dictionary<string, (string Href, string MediaType, string Properties)>(StringComparer.OrdinalIgnoreCase);
+        foreach (Match itemMatch in OpfItemTagRegex().Matches(opfXml))
         {
-            string? id = item.Attribute("id")?.Value;
-            string? href = item.Attribute("href")?.Value;
-            if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(href))
-                continue;
-            manifest[id] = (
-                Uri.UnescapeDataString(href),
-                item.Attribute("media-type")?.Value ?? "",
-                item.Attribute("properties")?.Value ?? "");
+            string? id = null, href = null, mediaType = "", props = "";
+            foreach (Match attr in XmlAttrRegex().Matches(itemMatch.Groups[1].Value))
+            {
+                string attrName = attr.Groups[1].Value;
+                string attrVal = attr.Groups[2].Success ? attr.Groups[2].Value : attr.Groups[3].Value;
+                if (attrName.Equals("id", StringComparison.OrdinalIgnoreCase)) id = attrVal;
+                else if (attrName.Equals("href", StringComparison.OrdinalIgnoreCase)) href = Uri.UnescapeDataString(WebUtility.HtmlDecode(attrVal));
+                else if (attrName.Equals("media-type", StringComparison.OrdinalIgnoreCase)) mediaType = attrVal;
+                else if (attrName.Equals("properties", StringComparison.OrdinalIgnoreCase)) props = attrVal;
+            }
+            if (!string.IsNullOrWhiteSpace(id) && !string.IsNullOrWhiteSpace(href))
+                manifest[id] = (href, mediaType, props);
         }
 
-        Dictionary<string, string> tocLabels = ExtractTocLabels(bookDirFull, opfDir, manifest);
+        Dictionary<string, string> tocLabels = ExtractTocLabels(archive, entryMap, opfDir, manifest);
 
-        List<EbookChapter> chapters = [];
+        var chapters = new List<EbookChapter>();
         int idx = 0;
-        foreach (XElement itemRef in opfDoc.Descendants().Where(e => e.Name.LocalName == "itemref"))
+        foreach (Match refMatch in OpfItemRefRegex().Matches(opfXml))
         {
-            string? idref = itemRef.Attribute("idref")?.Value;
-            if (string.IsNullOrWhiteSpace(idref) || !manifest.TryGetValue(idref, out var item))
+            string idref = refMatch.Groups[1].Success ? refMatch.Groups[1].Value : refMatch.Groups[2].Value;
+            if (!manifest.TryGetValue(idref, out var item))
+                continue;
+            if (!TryResolveRelative(opfDir, item.Href, out string chNorm) || !entryMap.ContainsKey(chNorm))
                 continue;
 
-            string absChapter = Path.GetFullPath(Path.Combine(opfDir, item.Href));
-            if (!absChapter.StartsWith(bookDirFull, StringComparison.OrdinalIgnoreCase) || !File.Exists(absChapter))
-                continue;
-
-            string relFromRoot = Path.GetRelativePath(bookDir, absChapter).Replace('\\', '/');
             idx++;
-            string label = tocLabels.TryGetValue(relFromRoot, out string? tocTitle)
-                ? tocTitle
-                : $"第 {idx} 節";
-            chapters.Add(new EbookChapter(label, relFromRoot));
+            string label = tocLabels.TryGetValue(chNorm, out string? tocTitle) ? tocTitle : $"第 {idx} 節";
+            chapters.Add(new EbookChapter(label, chNorm));
         }
 
         if (chapters.Count == 0)
             throw new InvalidDataException("EPUB 中沒有可閱讀的章節內容。");
 
-        WriteReaderShell(bookDir, bookId, title, chapters);
-        return new OpenedEbook(bookId, title, "epub", bookDir, "__reader.html", chapters);
+        byte[] readerBytes = BuildReaderShellBytes(bookId, title, chapters);
+        return new OpenedEbook(bookId, title, "epub", epubPath, "__reader.html", chapters, readerBytes, epubEntryMap: entryMap);
     }
 
     private static Dictionary<string, string> ExtractTocLabels(
-        string bookDirFull,
+        ZipArchive archive,
+        Dictionary<string, string> entryMap,
         string opfDir,
         Dictionary<string, (string Href, string MediaType, string Properties)> manifest)
     {
         var labels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        // Try EPUB 3 nav document first, then EPUB 2 NCX.
-        var navItem = manifest.Values.FirstOrDefault(m =>
-            m.Properties.Split(' ', StringSplitOptions.RemoveEmptyEntries).Contains("nav", StringComparer.OrdinalIgnoreCase));
-        if (!string.IsNullOrWhiteSpace(navItem.Href))
+        foreach (var item in manifest.Values)
         {
-            string navPath = Path.GetFullPath(Path.Combine(opfDir, navItem.Href));
-            if (navPath.StartsWith(bookDirFull, StringComparison.OrdinalIgnoreCase) && File.Exists(navPath))
-            {
-                try
-                {
-                    XDocument navDoc = XDocument.Load(navPath);
-                    string navDir = Path.GetDirectoryName(navPath) ?? opfDir;
-                    foreach (XElement a in navDoc.Descendants().Where(e => e.Name.LocalName == "a"))
-                    {
-                        string? href = a.Attribute("href")?.Value;
-                        string text = a.Value.Trim();
-                        if (string.IsNullOrWhiteSpace(href) || string.IsNullOrWhiteSpace(text))
-                            continue;
-                        string cleanHref = Uri.UnescapeDataString(href.Split('#')[0]);
-                        if (string.IsNullOrWhiteSpace(cleanHref))
-                            continue;
-                        string abs = Path.GetFullPath(Path.Combine(navDir, cleanHref));
-                        if (abs.StartsWith(bookDirFull, StringComparison.OrdinalIgnoreCase))
-                        {
-                            string rel = Path.GetRelativePath(bookDirFull, abs).Replace('\\', '/');
-                            labels.TryAdd(rel, text);
-                        }
-                    }
-                }
-                catch { /* ignore malformed nav */ }
-            }
-        }
+            bool isNav = item.Properties.Contains("nav", StringComparison.OrdinalIgnoreCase);
+            bool isNcx = item.MediaType.Contains("dtbncx", StringComparison.OrdinalIgnoreCase) ||
+                         item.Href.EndsWith(".ncx", StringComparison.OrdinalIgnoreCase);
+            if (!isNav && !isNcx)
+                continue;
 
-        var ncxItem = manifest.Values.FirstOrDefault(m =>
-            m.MediaType.Contains("dtbncx", StringComparison.OrdinalIgnoreCase) ||
-            m.Href.EndsWith(".ncx", StringComparison.OrdinalIgnoreCase));
-        if (!string.IsNullOrWhiteSpace(ncxItem.Href))
-        {
-            string ncxPath = Path.GetFullPath(Path.Combine(opfDir, ncxItem.Href));
-            if (ncxPath.StartsWith(bookDirFull, StringComparison.OrdinalIgnoreCase) && File.Exists(ncxPath))
+            if (!TryResolveRelative(opfDir, item.Href, out string tocNorm) ||
+                !entryMap.TryGetValue(tocNorm, out string? tocEntryName))
+                continue;
+
+            string tocDir = GetArchiveDirectory(tocNorm);
+            string tocText = ReadEntryText(archive.GetEntry(tocEntryName)!);
+
+            if (isNav)
             {
-                try
+                foreach (Match m in NavLinkRegex().Matches(tocText))
                 {
-                    XDocument ncxDoc = XDocument.Load(ncxPath);
-                    string ncxDir = Path.GetDirectoryName(ncxPath) ?? opfDir;
-                    foreach (XElement navPoint in ncxDoc.Descendants().Where(e => e.Name.LocalName == "navPoint"))
-                    {
-                        string? text = navPoint.Descendants().FirstOrDefault(e => e.Name.LocalName == "text")?.Value?.Trim();
-                        string? src = navPoint.Elements().FirstOrDefault(e => e.Name.LocalName == "content")?.Attribute("src")?.Value;
-                        if (string.IsNullOrWhiteSpace(text) || string.IsNullOrWhiteSpace(src))
-                            continue;
-                        string cleanSrc = Uri.UnescapeDataString(src.Split('#')[0]);
-                        string abs = Path.GetFullPath(Path.Combine(ncxDir, cleanSrc));
-                        if (abs.StartsWith(bookDirFull, StringComparison.OrdinalIgnoreCase))
-                        {
-                            string rel = Path.GetRelativePath(bookDirFull, abs).Replace('\\', '/');
-                            labels.TryAdd(rel, text);
-                        }
-                    }
+                    string href = WebUtility.HtmlDecode(m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value);
+                    string text = WebUtility.HtmlDecode(StripHtmlTagsRegex().Replace(m.Groups[3].Value, "")).Trim();
+                    if (string.IsNullOrWhiteSpace(href) || string.IsNullOrWhiteSpace(text))
+                        continue;
+                    string cleanHref = Uri.UnescapeDataString(href.Split('#')[0]);
+                    if (TryResolveRelative(tocDir, cleanHref, out string targetNorm))
+                        labels.TryAdd(targetNorm, text);
                 }
-                catch { /* ignore malformed ncx */ }
+            }
+            else
+            {
+                foreach (Match m in NcxNavPointRegex().Matches(tocText))
+                {
+                    string text = WebUtility.HtmlDecode(StripHtmlTagsRegex().Replace(m.Groups[1].Value, "")).Trim();
+                    string src = WebUtility.HtmlDecode(m.Groups[2].Success ? m.Groups[2].Value : m.Groups[3].Value);
+                    if (string.IsNullOrWhiteSpace(src) || string.IsNullOrWhiteSpace(text))
+                        continue;
+                    string cleanSrc = Uri.UnescapeDataString(src.Split('#')[0]);
+                    if (TryResolveRelative(tocDir, cleanSrc, out string targetNorm))
+                        labels.TryAdd(targetNorm, text);
+                }
             }
         }
 
         return labels;
     }
 
-    private static OpenedEbook OpenTextOrMarkdown(string filePath, string bookId, string ext, string cacheRoot)
+    private static string ReadEntryText(ZipArchiveEntry entry)
     {
-        string bookDir = Path.Combine(cacheRoot, bookId);
-        if (Directory.Exists(bookDir))
-            Directory.Delete(bookDir, recursive: true);
-        Directory.CreateDirectory(bookDir);
-
-        string title = Path.GetFileNameWithoutExtension(filePath);
-        string content = ReadTextWithSmartEncoding(filePath);
-        List<(string Heading, List<string> Lines)> sections = SplitIntoChapters(content, title);
-
-        List<EbookChapter> chapters = [];
-        for (int i = 0; i < sections.Count; i++)
-        {
-            string rel = $"ch_{i + 1:D4}.html";
-            string html = BuildChapterHtml(sections[i].Heading, sections[i].Lines, isMarkdown: ext == ".md");
-            File.WriteAllText(Path.Combine(bookDir, rel), html, Encoding.UTF8);
-            chapters.Add(new EbookChapter(sections[i].Heading, rel));
-        }
-
-        WriteReaderShell(bookDir, bookId, title, chapters);
-        return new OpenedEbook(bookId, title, ext.TrimStart('.'), bookDir, "__reader.html", chapters);
+        using Stream stream = entry.Open();
+        using var sr = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        return sr.ReadToEnd();
     }
 
-    private static string ReadTextWithSmartEncoding(string filePath)
+    private static OpenedEbook OpenTextOrMarkdown(string filePath, string bookId, string ext)
     {
-        byte[] bytes = File.ReadAllBytes(filePath);
-        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
-            return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
-        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
-            return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
-        if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
-            return Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
+        string title = Path.GetFileNameWithoutExtension(filePath);
+        (Encoding encoding, int bomLength) = DetectTextEncoding(filePath);
+        List<TextChapterSpan> spans = IndexTextChapters(filePath, title, encoding, bomLength);
+
+        var chapters = new List<EbookChapter>(spans.Count);
+        for (int i = 0; i < spans.Count; i++)
+            chapters.Add(new EbookChapter(spans[i].Title, $"ch_{i + 1:D4}.html"));
+
+        byte[] readerBytes = BuildReaderShellBytes(bookId, title, chapters);
+        return new OpenedEbook(
+            bookId,
+            title,
+            ext.TrimStart('.'),
+            filePath,
+            "__reader.html",
+            chapters,
+            readerBytes,
+            textSpans: spans,
+            textEncoding: encoding,
+            isMarkdown: ext == ".md");
+    }
+
+    private static (Encoding Encoding, int BomLength) DetectTextEncoding(string filePath)
+    {
+        Span<byte> sample = stackalloc byte[4096];
+        int read;
+        using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            read = fs.Read(sample);
+
+        if (read >= 3 && sample[0] == 0xEF && sample[1] == 0xBB && sample[2] == 0xBF)
+            return (new UTF8Encoding(false, false), 3);
+        if (read >= 2 && sample[0] == 0xFF && sample[1] == 0xFE)
+            return (Encoding.Unicode, 2);
+        if (read >= 2 && sample[0] == 0xFE && sample[1] == 0xFF)
+            return (Encoding.BigEndianUnicode, 2);
+
+        int validLen = read;
+        while (validLen > 0 && (sample[validLen - 1] & 0xC0) == 0x80)
+            validLen--;
+        if (validLen > 0 && sample[validLen - 1] >= 0xC0)
+            validLen--;
 
         try
         {
-            return new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true).GetString(bytes);
+            _ = new UTF8Encoding(false, true).GetCharCount(sample[..validLen]);
+            return (new UTF8Encoding(false, false), 0);
         }
         catch (DecoderFallbackException)
         {
-            // Fallback for legacy non-UTF8 text files without crashing.
-            return Encoding.Default.GetString(bytes);
+            return (Encoding.Default, 0);
         }
     }
 
-    public static List<(string Heading, List<string> Lines)> SplitIntoChapters(string text, string defaultTitle)
+    /// <summary>
+    /// SIMD-accelerated single-pass byte-offset chapter indexer: uses Span.IndexOf('\n')
+    /// and first-byte pre-filtering so >99% of prose lines allocate zero strings and skip regex.
+    /// </summary>
+    private static List<TextChapterSpan> IndexTextChapters(string filePath, string defaultTitle, Encoding encoding, int bomLength)
     {
-        string[] rawLines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
-        var sections = new List<(string Heading, List<string> Lines)>();
-        string currentHeading = defaultTitle;
-        var currentLines = new List<string>();
-        bool foundExplicitHeading = false;
+        var spans = new List<TextChapterSpan>();
+        long fileLength;
 
-        foreach (string line in rawLines)
+        using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536))
         {
-            string trimmed = line.Trim();
-            if (trimmed.Length > 0 && ChapterHeadingRegex().IsMatch(trimmed))
-            {
-                if (currentLines.Any(l => !string.IsNullOrWhiteSpace(l)))
-                    sections.Add((currentHeading, currentLines));
+            fileLength = fs.Length;
+            fs.Seek(bomLength, SeekOrigin.Begin);
 
-                currentHeading = trimmed.TrimStart('#', ' ');
-                currentLines = [];
-                foundExplicitHeading = true;
-            }
-            else
+            bool isUtf16 = encoding.CodePage is 1200 or 1201;
+            if (isUtf16)
             {
-                currentLines.Add(line);
-            }
-        }
-
-        if (currentLines.Count > 0 || sections.Count == 0)
-            sections.Add((currentHeading, currentLines));
-
-        // If a very long TXT has no chapter headers, split into ~12k-char pages for snappy rendering.
-        if (!foundExplicitHeading && sections.Count == 1 && text.Length > 14000)
-        {
-            List<string> allLines = sections[0].Lines;
-            sections.Clear();
-            var chunk = new List<string>();
-            int charCount = 0;
-            int part = 1;
-            foreach (string line in allLines)
-            {
-                chunk.Add(line);
-                charCount += line.Length + 1;
-                if (charCount >= 12000 && string.IsNullOrWhiteSpace(line))
+                long bodyLen = Math.Max(0, fileLength - bomLength);
+                const int chunkBytes = 32768;
+                if (bodyLen <= chunkBytes)
                 {
-                    sections.Add(($"第 {part++} 頁", chunk));
-                    chunk = [];
-                    charCount = 0;
+                    spans.Add(new TextChapterSpan(defaultTitle, bomLength, (int)bodyLen));
+                }
+                else
+                {
+                    int part = 1;
+                    for (long pos = bomLength; pos < fileLength; pos += chunkBytes)
+                    {
+                        int len = (int)Math.Min(chunkBytes, fileLength - pos);
+                        if ((len & 1) == 1 && pos + len < fileLength) len--;
+                        spans.Add(new TextChapterSpan($"第 {part++} 頁", pos, len));
+                    }
+                }
+                return spans;
+            }
+
+            bool isUtf8 = encoding.CodePage == 65001;
+            byte[] buf = ArrayPool<byte>.Shared.Rent(65536);
+            byte[] carry = new byte[192];
+            int carryLen = 0;
+            bool carryOverflow = false;
+            try
+            {
+                long currentStart = bomLength;
+                string currentHeading = defaultTitle;
+                bool currentHasContent = false;
+                bool foundExplicitHeading = false;
+
+                long lineStartOffset = bomLength;
+                long filePos = bomLength;
+                int bytesRead;
+
+                while ((bytesRead = fs.Read(buf, 0, buf.Length)) > 0)
+                {
+                    int pos = 0;
+                    while (pos < bytesRead)
+                    {
+                        int nlRel = buf.AsSpan(pos, bytesRead - pos).IndexOf((byte)'\n');
+                        if (nlRel >= 0)
+                        {
+                            int segLen = nlRel;
+                            long nextLineOffset = filePos + pos + segLen + 1;
+
+                            if (carryLen == 0 && !carryOverflow)
+                            {
+                                // Fast path: entire line lives in current buffer slice -> zero copy!
+                                ReadOnlySpan<byte> lineSpan = TrimLineBytes(buf.AsSpan(pos, segLen));
+                                CheckCandidateLine(
+                                    lineSpan, encoding, isUtf8, lineStartOffset, nextLineOffset,
+                                    ref currentStart, ref currentHeading, ref currentHasContent, ref foundExplicitHeading, spans);
+                            }
+                            else if (!carryOverflow)
+                            {
+                                if (carryLen + segLen <= carry.Length)
+                                {
+                                    Buffer.BlockCopy(buf, pos, carry, carryLen, segLen);
+                                    carryLen += segLen;
+                                    ReadOnlySpan<byte> lineSpan = TrimLineBytes(carry.AsSpan(0, carryLen));
+                                    CheckCandidateLine(
+                                        lineSpan, encoding, isUtf8, lineStartOffset, nextLineOffset,
+                                        ref currentStart, ref currentHeading, ref currentHasContent, ref foundExplicitHeading, spans);
+                                }
+                                else
+                                {
+                                    currentHasContent = true;
+                                }
+                            }
+                            else
+                            {
+                                currentHasContent = true;
+                            }
+
+                            carryLen = 0;
+                            carryOverflow = false;
+                            lineStartOffset = nextLineOffset;
+                            pos += segLen + 1;
+                        }
+                        else
+                        {
+                            int rem = bytesRead - pos;
+                            if (!carryOverflow && carryLen + rem <= carry.Length)
+                            {
+                                Buffer.BlockCopy(buf, pos, carry, carryLen, rem);
+                                carryLen += rem;
+                            }
+                            else
+                            {
+                                carryOverflow = true;
+                                currentHasContent = true;
+                            }
+                            pos = bytesRead;
+                        }
+                    }
+                    filePos += bytesRead;
+                }
+
+                if (carryLen > 0 && !carryOverflow)
+                {
+                    ReadOnlySpan<byte> lineSpan = TrimLineBytes(carry.AsSpan(0, carryLen));
+                    CheckCandidateLine(
+                        lineSpan, encoding, isUtf8, lineStartOffset, fileLength,
+                        ref currentStart, ref currentHeading, ref currentHasContent, ref foundExplicitHeading, spans);
+                }
+
+                if (currentStart < fileLength || spans.Count == 0)
+                    spans.Add(new TextChapterSpan(currentHeading, currentStart, (int)Math.Max(0, fileLength - currentStart)));
+
+                if (!foundExplicitHeading && spans.Count == 1 && fileLength - bomLength > 28000)
+                {
+                    spans.Clear();
+                    SplitLargePlainFile(fs, bomLength, fileLength, buf, spans);
                 }
             }
-            if (chunk.Count > 0)
-                sections.Add(($"第 {part} 頁", chunk));
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buf);
+            }
         }
 
-        return sections;
+        return spans;
     }
 
-    private static string BuildChapterHtml(string heading, List<string> lines, bool isMarkdown)
+    private static ReadOnlySpan<byte> TrimLineBytes(ReadOnlySpan<byte> span)
     {
-        var sb = new StringBuilder();
+        int start = 0;
+        int end = span.Length;
+        while (start < end && span[start] is (byte)' ' or (byte)'\t' or (byte)'\r') start++;
+        while (end > start && span[end - 1] is (byte)' ' or (byte)'\t' or (byte)'\r') end--;
+        return span[start..end];
+    }
+
+    private static void CheckCandidateLine(
+        ReadOnlySpan<byte> lineSpan,
+        Encoding encoding,
+        bool isUtf8,
+        long lineStart,
+        long nextLineStart,
+        ref long currentStart,
+        ref string currentHeading,
+        ref bool currentHasContent,
+        ref bool foundExplicitHeading,
+        List<TextChapterSpan> spans)
+    {
+        if (lineSpan.IsEmpty)
+            return;
+
+        if (lineSpan.Length > 160)
+        {
+            currentHasContent = true;
+            return;
+        }
+
+        // Fast first-byte rejection skips string allocation & regex on >99% of UTF-8 prose lines.
+        if (isUtf8)
+        {
+            byte b0 = lineSpan[0];
+            bool maybeHeading =
+                b0 == (byte)'#' ||
+                b0 == (byte)'C' || b0 == (byte)'c' ||
+                (b0 == 0xE7 && lineSpan.Length >= 3 && lineSpan[1] == 0xAC && lineSpan[2] == 0xAC) || // '第' in UTF-8
+                (b0 == 0xE3 && lineSpan.Length >= 3 && lineSpan[1] == 0x80 && lineSpan[2] == 0x80);   // fullwidth space '　'
+            if (!maybeHeading)
+            {
+                currentHasContent = true;
+                return;
+            }
+        }
+
+        string line = encoding.GetString(lineSpan).Trim();
+        if (line.Length == 0)
+            return;
+
+        if (ChapterHeadingRegex().IsMatch(line))
+        {
+            if (currentHasContent && lineStart > currentStart)
+                spans.Add(new TextChapterSpan(currentHeading, currentStart, (int)(lineStart - currentStart)));
+
+            currentHeading = line.TrimStart('#', ' ');
+            currentStart = nextLineStart;
+            currentHasContent = false;
+            foundExplicitHeading = true;
+        }
+        else
+        {
+            currentHasContent = true;
+        }
+    }
+
+    private static void SplitLargePlainFile(FileStream fs, long bomLength, long fileLength, byte[] buf, List<TextChapterSpan> spans)
+    {
+        const int targetChunk = 24576;
+        long chunkStart = bomLength;
+        int part = 1;
+
+        while (chunkStart < fileLength)
+        {
+            long desiredEnd = Math.Min(fileLength, chunkStart + targetChunk);
+            if (desiredEnd >= fileLength)
+            {
+                spans.Add(new TextChapterSpan($"第 {part++} 頁", chunkStart, (int)(fileLength - chunkStart)));
+                break;
+            }
+
+            fs.Seek(desiredEnd, SeekOrigin.Begin);
+            int read = fs.Read(buf, 0, Math.Min(buf.Length, 4096));
+            int nl = Array.IndexOf(buf, (byte)'\n', 0, read);
+            long chunkEnd = nl >= 0 ? desiredEnd + nl + 1 : desiredEnd;
+            spans.Add(new TextChapterSpan($"第 {part++} 頁", chunkStart, (int)(chunkEnd - chunkStart)));
+            chunkStart = chunkEnd;
+        }
+    }
+
+    internal static string BuildChapterHtml(string heading, string chapterText, bool isMarkdown)
+    {
+        var sb = new StringBuilder(Math.Max(512, chapterText.Length + 256));
         sb.Append("<!doctype html><html lang=\"zh-Hant\"><head><meta charset=\"utf-8\"><title>");
         sb.Append(WebUtility.HtmlEncode(heading));
         sb.Append("</title></head><body><h1>");
@@ -356,9 +695,11 @@ public static partial class EbookReader
         sb.Append("</h1>");
 
         bool inCodeBlock = false;
-        foreach (string raw in lines)
+        using var sr = new StringReader(chapterText);
+        string? raw;
+        while ((raw = sr.ReadLine()) is not null)
         {
-            if (isMarkdown && raw.TrimStart().StartsWith("```"))
+            if (isMarkdown && raw.TrimStart().StartsWith("```", StringComparison.Ordinal))
             {
                 sb.Append(inCodeBlock ? "</code></pre>" : "<pre><code>");
                 inCodeBlock = !inCodeBlock;
@@ -374,13 +715,13 @@ public static partial class EbookReader
             if (trimmed.Length == 0)
                 continue;
 
-            if (isMarkdown && trimmed.StartsWith("### "))
+            if (isMarkdown && trimmed.StartsWith("### ", StringComparison.Ordinal))
                 sb.Append("<h3>").Append(WebUtility.HtmlEncode(trimmed[4..])).Append("</h3>");
-            else if (isMarkdown && trimmed.StartsWith("## "))
+            else if (isMarkdown && trimmed.StartsWith("## ", StringComparison.Ordinal))
                 sb.Append("<h2>").Append(WebUtility.HtmlEncode(trimmed[3..])).Append("</h2>");
-            else if (isMarkdown && trimmed.StartsWith("# "))
+            else if (isMarkdown && trimmed.StartsWith("# ", StringComparison.Ordinal))
                 sb.Append("<h1>").Append(WebUtility.HtmlEncode(trimmed[2..])).Append("</h1>");
-            else if (isMarkdown && (trimmed.StartsWith("- ") || trimmed.StartsWith("* ")))
+            else if (isMarkdown && (trimmed.StartsWith("- ", StringComparison.Ordinal) || trimmed.StartsWith("* ", StringComparison.Ordinal)))
                 sb.Append("<p class=\"li\">• ").Append(WebUtility.HtmlEncode(trimmed[2..])).Append("</p>");
             else
                 sb.Append("<p>").Append(WebUtility.HtmlEncode(trimmed)).Append("</p>");
@@ -392,11 +733,15 @@ public static partial class EbookReader
         return sb.ToString();
     }
 
-    private static void WriteReaderShell(string bookDir, string bookId, string title, List<EbookChapter> chapters)
+    private static byte[] BuildReaderShellBytes(string bookId, string title, List<EbookChapter> chapters)
     {
-        string chaptersJson = JsonSerializer.Serialize(chapters.Select(c => new { title = c.Title, path = c.RelativePath }));
+        var dtoList = new List<EbookChapterDto>(chapters.Count);
+        for (int i = 0; i < chapters.Count; i++)
+            dtoList.Add(new EbookChapterDto(chapters[i].Title, chapters[i].RelativePath));
+
+        string chaptersJson = JsonSerializer.Serialize(dtoList, AppJsonContext.Default.ListEbookChapterDto);
         string safeTitle = WebUtility.HtmlEncode(title);
-        string safeBookId = JsonSerializer.Serialize(bookId);
+        string safeBookId = "\"" + bookId + "\"";
 
         string html = $$"""
 <!doctype html>
@@ -590,7 +935,53 @@ loadChapter(state.chapter || 0, state.scrollRatio || 0);
 </html>
 """;
 
-        File.WriteAllText(Path.Combine(bookDir, "__reader.html"), html, Encoding.UTF8);
+        return Encoding.UTF8.GetBytes(html);
+    }
+
+    internal static bool TryNormalizeArchivePath(string rawPath, out string normalized)
+    {
+        normalized = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawPath))
+            return false;
+
+        string unified = rawPath.Replace('\\', '/').Trim();
+        if (unified.StartsWith('/') || unified.Contains(':'))
+            return false;
+
+        string[] parts = unified.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var stack = new List<string>(parts.Length);
+        foreach (string part in parts)
+        {
+            if (part == ".") continue;
+            if (part == "..")
+            {
+                if (stack.Count == 0)
+                    return false;
+                stack.RemoveAt(stack.Count - 1);
+            }
+            else
+            {
+                stack.Add(part);
+            }
+        }
+
+        if (stack.Count == 0)
+            return false;
+
+        normalized = string.Join('/', stack);
+        return true;
+    }
+
+    private static bool TryResolveRelative(string baseDir, string href, out string resolved)
+    {
+        string combined = string.IsNullOrEmpty(baseDir) ? href : $"{baseDir}/{href}";
+        return TryNormalizeArchivePath(combined, out resolved);
+    }
+
+    private static string GetArchiveDirectory(string normalizedPath)
+    {
+        int slash = normalizedPath.LastIndexOf('/');
+        return slash > 0 ? normalizedPath[..slash] : string.Empty;
     }
 
     private static string ComputeBookId(string fullPath)

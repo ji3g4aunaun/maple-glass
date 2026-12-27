@@ -43,7 +43,10 @@ internal sealed class OverlayForm : Form
     private readonly LockBadgeForm _lockBadge;
     private readonly bool _isElevated = Win32.IsRunningAsAdministrator();
     private readonly List<PillButton> _pillButtons = [];
-    private readonly Font _pillFont = new("Microsoft JhengHei UI", 8.2f, FontStyle.Bold);
+    private int[] _lastPillSeconds = [];
+    private byte[] _lastPillStates = [];
+    private bool? _lastAllRunning;
+    private OpenedEbook? _currentEbook;
 
     private bool _clickThrough;
     private bool _isHidden;
@@ -52,8 +55,8 @@ internal sealed class OverlayForm : Form
     private bool _miniBeforeFullscreen;
     private bool _inModalDialog;
     private bool _flashPhase;
-    private int _topmostTickCounter;
-    private DateTime _lastTickUtc = DateTime.UtcNow;
+    private int _topmostElapsedMs;
+    private long _lastTickStamp = Stopwatch.GetTimestamp();
     private Color _currentBorderColor = UiTheme.BorderFrame;
     private readonly Dictionary<int, string> _activeHotkeys = new();
     private readonly Dictionary<string, string> _hotkeyStatusHints = new(StringComparer.OrdinalIgnoreCase);
@@ -73,7 +76,7 @@ internal sealed class OverlayForm : Form
         Padding = new Padding(BorderThickness);
         BackColor = _currentBorderColor;
         ForeColor = UiTheme.TextPrimary;
-        Font = new Font("Microsoft JhengHei UI", 8.5f);
+        Font = UiTheme.FontUi;
         KeyPreview = true;
         Icon = CreateAppIcon();
 
@@ -110,7 +113,7 @@ internal sealed class OverlayForm : Form
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft,
             ForeColor = UiTheme.TextSecondary,
-            Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Bold),
+            Font = UiTheme.FontUiBold,
             Cursor = Cursors.SizeAll,
             AutoEllipsis = true
         };
@@ -157,7 +160,7 @@ internal sealed class OverlayForm : Form
             Height = 25,
             TextAlign = ContentAlignment.MiddleRight,
             ForeColor = UiTheme.TextSecondary,
-            Font = new Font("Consolas", 8.5f),
+            Font = UiTheme.FontMono,
             Margin = new Padding(0, 0, 2, 0)
         };
 
@@ -215,7 +218,7 @@ internal sealed class OverlayForm : Form
         };
 
         var btnBack = MakeGhostPill("‹", 24, "上一頁");
-        btnBack.Font = new Font("Segoe UI", 11f);
+        btnBack.Font = UiTheme.FontNavArrow;
         btnBack.Click += (_, _) => { if (_webView?.CoreWebView2?.CanGoBack == true) _webView.CoreWebView2.GoBack(); };
 
         var btnReload = MakeGhostPill("↻", 24, "重新整理");
@@ -383,9 +386,9 @@ internal sealed class OverlayForm : Form
         _trayIcon.DoubleClick += (_, _) => RestoreAndUnlock();
         _trayIcon.ContextMenuStrip = BuildTrayMenu();
 
-        _tickTimer = new System.Windows.Forms.Timer { Interval = 250 };
+        _tickTimer = new System.Windows.Forms.Timer { Interval = 2000 };
         _tickTimer.Tick += OnTimerTick;
-        _tickTimer.Start();
+        UpdateTimerCadence();
 
         _lockBadge = new LockBadgeForm();
         _lockBadge.UnlockRequested += (_, _) =>
@@ -473,7 +476,10 @@ internal sealed class OverlayForm : Form
             Directory.CreateDirectory(AppSettings.WebView2UserDataDir);
             var options = new CoreWebView2EnvironmentOptions
             {
-                AdditionalBrowserArguments = "--enable-encrypted-media --enable-widevine --autoplay-policy=no-user-gesture-required"
+                AdditionalBrowserArguments =
+                    "--enable-encrypted-media --enable-widevine --autoplay-policy=no-user-gesture-required " +
+                    "--disable-background-networking --disable-sync --no-first-run --disable-default-apps " +
+                    "--disable-extensions --disable-features=msEdgeSidebarV2,msHubApps,EdgeCollections,ShoppingList"
             };
             CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(
                 browserExecutableFolder: null,
@@ -487,6 +493,26 @@ internal sealed class OverlayForm : Form
             core.Settings.IsStatusBarEnabled = false;
             core.Settings.AreDefaultContextMenusEnabled = true;
             core.Settings.IsZoomControlEnabled = true;
+            core.Settings.IsSwipeNavigationEnabled = false;
+
+            // Serve local EPUB / TXT / MD chapters on demand from memory/ZIP with zero disk cache writes.
+            core.AddWebResourceRequestedFilter($"https://{EbookReader.VirtualHostName}/*", CoreWebView2WebResourceContext.All);
+            core.WebResourceRequested += (_, e) =>
+            {
+                OpenedEbook? book = _currentEbook;
+                if (book is null || !Uri.TryCreate(e.Request.Uri, UriKind.Absolute, out Uri? uri))
+                    return;
+
+                if (book.TryReadResource(uri.AbsolutePath, out byte[] data, out string mime))
+                {
+                    var ms = new MemoryStream(data, writable: false);
+                    e.Response = core.Environment.CreateWebResourceResponse(ms, 200, "OK", $"Content-Type: {mime}");
+                }
+                else
+                {
+                    e.Response = core.Environment.CreateWebResourceResponse(null, 404, "Not Found", "");
+                }
+            };
 
             core.SourceChanged += (_, _) =>
             {
@@ -575,12 +601,13 @@ internal sealed class OverlayForm : Form
 
         var menu = new ContextMenuStrip
         {
-            Renderer = new DarkMenuRenderer(),
+            Renderer = UiTheme.MenuRenderer,
             BackColor = UiTheme.BgSurface,
             ForeColor = UiTheme.TextPrimary,
             ShowImageMargin = false,
-            Font = new Font("Microsoft JhengHei UI", 9f)
+            Font = UiTheme.FontDialog
         };
+        menu.Closed += (_, _) => BeginInvoke(menu.Dispose);
         menu.Items.Add("開啟電子書檔案 (EPUB / PDF / TXT / MD)...", null, (_, _) => PromptOpenEbookFile());
         menu.Items.Add(new ToolStripSeparator());
 
@@ -642,15 +669,14 @@ internal sealed class OverlayForm : Form
 
             if (book.Format == "pdf")
             {
+                _currentEbook = null;
                 _webView.CoreWebView2.Navigate(new Uri(Path.GetFullPath(filePath)).AbsoluteUri);
             }
             else
             {
-                _webView.CoreWebView2.SetVirtualHostNameToFolderMapping(
-                    EbookReader.VirtualHostName,
-                    book.ServeFolder,
-                    CoreWebView2HostResourceAccessKind.Allow);
-                _webView.CoreWebView2.Navigate($"https://{EbookReader.VirtualHostName}/{book.EntryRelativePath}");
+                _currentEbook = book;
+                // Cache-bust query ensures WebView2 reloads cleanly when switching between two books.
+                _webView.CoreWebView2.Navigate($"https://{EbookReader.VirtualHostName}/{book.EntryRelativePath}?b={book.BookId}");
             }
         }
         catch (Exception ex)
@@ -836,15 +862,20 @@ internal sealed class OverlayForm : Form
         if (_isHidden)
         {
             Win32.ShowWindow(Handle, Win32.SW_HIDE);
+            if (_webView.CoreWebView2 is not null)
+                _webView.CoreWebView2.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Low;
         }
         else
         {
             Win32.ShowWindow(Handle, Win32.SW_SHOWNOACTIVATE);
             Win32.SetOverlayStyle(Handle, _clickThrough, _settings.Opacity);
+            if (_webView.CoreWebView2 is not null)
+                _webView.CoreWebView2.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal;
         }
 
         if (_clickThrough)
             _lockBadge.SyncToOverlay(Bounds, _isHidden, _settings.Opacity);
+        UpdateTimerCadence();
     }
 
     private void ToggleMiniMode()
@@ -893,7 +924,9 @@ internal sealed class OverlayForm : Form
     private void ToggleAllTimers()
     {
         _timerEngine.ToggleAll();
+        _lastTickStamp = Stopwatch.GetTimestamp();
         UpdateTimerPillsVisual();
+        UpdateTimerCadence();
     }
 
     private void SyncSoundControls()
@@ -966,7 +999,7 @@ internal sealed class OverlayForm : Form
                 MinimumSize = new Size(76, 24),
                 CornerRadius = 12,
                 AutoWidth = true,
-                Font = _pillFont,
+                Font = UiTheme.FontSmallBold,
                 Margin = new Padding(0, 0, 6, 0),
                 FillColor = UiTheme.BgSurface,
                 HoverColor = UiTheme.BgHover,
@@ -979,95 +1012,147 @@ internal sealed class OverlayForm : Form
                     _timerEngine.TogglePause(index);
                 else if (e.Button == MouseButtons.Left)
                     _timerEngine.StartOrReset(index);
+                _lastTickStamp = Stopwatch.GetTimestamp();
                 UpdateTimerPillsVisual();
+                UpdateTimerCadence();
             };
             _toolTip.SetToolTip(pill, "左鍵：開始／重設倒數　右鍵：暫停／繼續");
             _pillButtons.Add(pill);
             _timerPillsPanel.Controls.Add(pill);
         }
 
+        _lastPillSeconds = new int[_pillButtons.Count];
+        _lastPillStates = new byte[_pillButtons.Count];
+        Array.Fill(_lastPillSeconds, -1);
+        Array.Fill(_lastPillStates, (byte)255);
+        _lastAllRunning = null;
+
         _timerPillsPanel.ResumeLayout();
         UpdateTimerPillsVisual();
+        UpdateTimerCadence();
+    }
+
+    private void UpdateTimerCadence()
+    {
+        // Adaptive cadence: 250ms while flashing alerts, 500ms while counting down, 2000ms idle keep-alive, stopped when hidden & idle.
+        int targetInterval;
+        if (_timerEngine.IsAnyAlerting)
+            targetInterval = 250;
+        else if (_timerEngine.IsAnyRunning)
+            targetInterval = 500;
+        else if (!_isHidden)
+            targetInterval = 2000;
+        else
+        {
+            if (_tickTimer.Enabled)
+                _tickTimer.Stop();
+            return;
+        }
+
+        if (_tickTimer.Interval != targetInterval)
+            _tickTimer.Interval = targetInterval;
+        if (!_tickTimer.Enabled)
+        {
+            _lastTickStamp = Stopwatch.GetTimestamp();
+            _tickTimer.Start();
+        }
     }
 
     private void OnTimerTick(object? sender, EventArgs e)
     {
-        DateTime now = DateTime.UtcNow;
-        double dt = Math.Clamp((now - _lastTickUtc).TotalSeconds, 0.05, 2.0);
-        _lastTickUtc = now;
+        long nowStamp = Stopwatch.GetTimestamp();
+        double dt = Math.Clamp(Stopwatch.GetElapsedTime(_lastTickStamp, nowStamp).TotalSeconds, 0.05, 5.0);
+        _lastTickStamp = nowStamp;
 
-        IReadOnlyList<string> expired = _timerEngine.Tick(dt);
-        if (expired.Count > 0 && _settings.SoundEnabled && _settings.SoundVolume > 0)
-            ChimePlayer.PlayAsync(_settings.SoundVolume);
-
-        _flashPhase = !_flashPhase;
-        UpdateTimerPillsVisual();
-        UpdateBorderColor();
-
-        if (!_isHidden && !_inModalDialog && ++_topmostTickCounter >= 8)
+        bool anyActive = _timerEngine.IsAnyRunning || _timerEngine.IsAnyAlerting;
+        if (anyActive)
         {
-            _topmostTickCounter = 0;
-            Win32.SetWindowPos(Handle, Win32.HWND_TOPMOST, 0, 0, 0, 0,
-                Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE);
-            if (_clickThrough)
-                _lockBadge.SyncToOverlay(Bounds, _isHidden, _settings.Opacity);
+            IReadOnlyList<string> expired = _timerEngine.Tick(dt);
+            if (expired.Count > 0 && _settings.SoundEnabled && _settings.SoundVolume > 0)
+                ChimePlayer.PlayAsync(_settings.SoundVolume);
+
+            if (_timerEngine.IsAnyAlerting)
+                _flashPhase = !_flashPhase;
+
+            UpdateTimerPillsVisual();
+            UpdateBorderColor();
+            UpdateTimerCadence();
+        }
+
+        if (!_isHidden && !_inModalDialog)
+        {
+            _topmostElapsedMs += _tickTimer.Interval;
+            if (_topmostElapsedMs >= 2000)
+            {
+                _topmostElapsedMs = 0;
+                Win32.SetWindowPos(Handle, Win32.HWND_TOPMOST, 0, 0, 0, 0,
+                    Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE);
+                if (_clickThrough)
+                    _lockBadge.SyncToOverlay(Bounds, _isHidden, _settings.Opacity);
+            }
         }
     }
 
     private void UpdateTimerPillsVisual()
     {
         bool running = _timerEngine.IsAnyRunning;
-        _btnToggleAllTimers.Text = running ? "⏸" : "▶";
-        _btnToggleAllTimers.FillColor = running ? UiTheme.AccentGreenSoft : UiTheme.BgControl;
-        _btnToggleAllTimers.BorderColor = running ? UiTheme.AccentGreenBorder : UiTheme.BorderSubtle;
-        _btnToggleAllTimers.ForeColor = running ? UiTheme.AccentGreen : UiTheme.TextPrimary;
-        _btnToggleAllTimers.Invalidate();
+        if (_lastAllRunning != running)
+        {
+            _lastAllRunning = running;
+            _btnToggleAllTimers.Text = running ? "⏸" : "▶";
+            _btnToggleAllTimers.FillColor = running ? UiTheme.AccentGreenSoft : UiTheme.BgControl;
+            _btnToggleAllTimers.BorderColor = running ? UiTheme.AccentGreenBorder : UiTheme.BorderSubtle;
+            _btnToggleAllTimers.ForeColor = running ? UiTheme.AccentGreen : UiTheme.TextPrimary;
+            _btnToggleAllTimers.Invalidate();
+        }
 
-        for (int i = 0; i < _pillButtons.Count && i < _timerEngine.States.Count; i++)
+        int count = Math.Min(_pillButtons.Count, _timerEngine.States.Count);
+        for (int i = 0; i < count; i++)
         {
             SkillTimerState s = _timerEngine.States[i];
+            int sec = s.DisplaySeconds;
+            byte stateCode = s.AlertSecondsLeft > 0 ? (_flashPhase ? (byte)3 : (byte)4)
+                : (s.IsRunning && s.RemainingSeconds <= SkillTimerEngine.PreWarningSeconds) ? (byte)2
+                : s.IsRunning ? (byte)1
+                : (byte)0;
+
+            bool secChanged = _lastPillSeconds[i] != sec;
+            bool stateChanged = _lastPillStates[i] != stateCode;
+            if (!secChanged && !stateChanged)
+                continue;
+
+            _lastPillSeconds[i] = sec;
+            _lastPillStates[i] = stateCode;
             PillButton pill = _pillButtons[i];
 
-            Color fill, border, fg;
-            Color? dot = null;
-            if (s.AlertSecondsLeft > 0)
+            if (stateChanged)
             {
-                fill = _flashPhase ? UiTheme.AccentRed : UiTheme.AccentAmber;
-                border = fill;
-                fg = Color.White;
+                Color fill, border, fg;
+                Color? dot = null;
+                switch (stateCode)
+                {
+                    case 3:
+                        fill = UiTheme.AccentRed; border = fill; fg = Color.White; break;
+                    case 4:
+                        fill = UiTheme.AccentAmber; border = fill; fg = Color.White; break;
+                    case 2:
+                        fill = UiTheme.AccentAmberSoft; border = UiTheme.AccentAmberBorder; fg = UiTheme.AccentAmber; dot = UiTheme.AccentAmber; break;
+                    case 1:
+                        fill = UiTheme.AccentGreenSoft; border = UiTheme.AccentGreenBorder; fg = UiTheme.AccentGreen; dot = UiTheme.AccentGreen; break;
+                    default:
+                        fill = UiTheme.BgSurface; border = UiTheme.BorderSubtle; fg = UiTheme.TextSecondary; break;
+                }
+                pill.FillColor = fill;
+                pill.BorderColor = border;
+                pill.ForeColor = fg;
+                pill.DotColor = dot;
             }
-            else if (s.IsRunning && s.RemainingSeconds <= SkillTimerEngine.PreWarningSeconds)
+
+            if (secChanged)
             {
-                fill = UiTheme.AccentAmberSoft;
-                border = UiTheme.AccentAmberBorder;
-                fg = UiTheme.AccentAmber;
-                dot = UiTheme.AccentAmber;
-            }
-            else if (s.IsRunning)
-            {
-                fill = UiTheme.AccentGreenSoft;
-                border = UiTheme.AccentGreenBorder;
-                fg = UiTheme.AccentGreen;
-                dot = UiTheme.AccentGreen;
+                pill.Text = $"{s.Config.Name}  {SkillTimerEngine.FormatSeconds(sec)}";
             }
             else
-            {
-                fill = UiTheme.BgSurface;
-                border = UiTheme.BorderSubtle;
-                fg = UiTheme.TextSecondary;
-            }
-
-            bool styleChanged = pill.FillColor != fill || pill.BorderColor != border ||
-                                pill.ForeColor != fg || pill.DotColor != dot;
-            pill.FillColor = fill;
-            pill.BorderColor = border;
-            pill.ForeColor = fg;
-            pill.DotColor = dot;
-
-            string text = $"{s.Config.Name}  {SkillTimerEngine.FormatTime(s.RemainingSeconds)}";
-            if (pill.Text != text)
-                pill.Text = text;
-            else if (styleChanged)
             {
                 pill.UpdateAutoWidth();
                 pill.Invalidate();
@@ -1137,11 +1222,11 @@ internal sealed class OverlayForm : Form
     {
         var menu = new ContextMenuStrip
         {
-            Renderer = new DarkMenuRenderer(),
+            Renderer = UiTheme.MenuRenderer,
             BackColor = UiTheme.BgSurface,
             ForeColor = UiTheme.TextPrimary,
             ShowImageMargin = false,
-            Font = new Font("Microsoft JhengHei UI", 9f)
+            Font = UiTheme.FontDialog
         };
         menu.Items.Add($"顯示 / 隱藏 ({HotkeyLabel(HotkeyToggleHide)})", null, (_, _) => ToggleHidden());
         menu.Items.Add($"切換滑鼠穿透鎖定 ({HotkeyLabel(HotkeyToggleLock)})", null, (_, _) => ToggleClickThrough());
@@ -1307,6 +1392,5 @@ internal sealed class OverlayForm : Form
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
         _toolTip.Dispose();
-        _pillFont.Dispose();
     }
 }

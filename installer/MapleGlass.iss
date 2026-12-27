@@ -1,5 +1,5 @@
 #define MyAppName "MapleGlass"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "ji3g4aunaun"
 #define MyAppURL "https://github.com/ji3g4aunaun/maple-glass"
 #define MyAppExeName "MapleGlass.exe"

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace MapleGlass;
 
@@ -15,6 +16,13 @@ public sealed class RecentBookEntry
     public string Title { get; set; } = "";
     public string FilePath { get; set; } = "";
 }
+
+[JsonSourceGenerationOptions(WriteIndented = true, PropertyNameCaseInsensitive = true)]
+[JsonSerializable(typeof(AppSettings))]
+[JsonSerializable(typeof(List<EbookChapterDto>))]
+internal sealed partial class AppJsonContext : JsonSerializerContext;
+
+internal sealed record EbookChapterDto(string title, string path);
 
 public sealed class AppSettings
 {
@@ -35,12 +43,6 @@ public sealed class AppSettings
     public List<SkillTimerConfig> Timers { get; set; } = CreateDefaultTimers();
     public List<RecentBookEntry> RecentBooks { get; set; } = [];
     public Dictionary<string, string> Hotkeys { get; set; } = HotkeyCatalog.CreateDefaults();
-
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = true,
-        PropertyNameCaseInsensitive = true
-    };
 
     private static readonly HashSet<string> OAuthPopupHosts = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -89,8 +91,8 @@ public sealed class AppSettings
         {
             if (File.Exists(target))
             {
-                string json = File.ReadAllText(target);
-                AppSettings? loaded = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
+                using FileStream fs = File.OpenRead(target);
+                AppSettings? loaded = JsonSerializer.Deserialize(fs, AppJsonContext.Default.AppSettings);
                 if (loaded is not null)
                 {
                     loaded.Sanitize();
@@ -117,7 +119,8 @@ public sealed class AppSettings
             Directory.CreateDirectory(dir);
 
         string tempPath = target + ".tmp";
-        File.WriteAllText(tempPath, JsonSerializer.Serialize(this, JsonOptions));
+        using (FileStream fs = File.Create(tempPath))
+            JsonSerializer.Serialize(fs, this, AppJsonContext.Default.AppSettings);
         File.Move(tempPath, target, overwrite: true);
     }
 
@@ -162,7 +165,6 @@ public sealed class AppSettings
         if (trimmed.Length == 0)
             return null;
 
-        // Local video file path (e.g. D:\Anime\ep01.mp4)
         if (Path.IsPathRooted(trimmed) && File.Exists(trimmed))
             return new Uri(trimmed).AbsoluteUri;
 

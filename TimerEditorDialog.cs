@@ -12,7 +12,6 @@ internal sealed class TimerEditorDialog : Form
     private readonly CheckBox _enabledCheck;
     private readonly SlimSlider _volumeSlider;
     private readonly Label _volumeValueLabel;
-    private readonly Font _monoFont = new("Consolas", 8.5f);
     private bool _updatingFields;
 
     public List<SkillTimerConfig> ResultTimers => _timers;
@@ -38,7 +37,7 @@ internal sealed class TimerEditorDialog : Form
         ClientSize = new Size(496, 356);
         BackColor = UiTheme.BgBase;
         ForeColor = UiTheme.TextPrimary;
-        Font = new Font("Microsoft JhengHei UI", 9f);
+        Font = UiTheme.FontDialog;
 
         // Left: dark framed list of timers
         var listFrame = new Panel
@@ -107,7 +106,7 @@ internal sealed class TimerEditorDialog : Form
         foreach ((string label, int sec) in presets)
         {
             var chip = MakePill(label, 50, 22, UiTheme.BgControl, UiTheme.BorderSubtle);
-            chip.Font = new Font("Microsoft JhengHei UI", 8f);
+            chip.Font = UiTheme.FontSmall;
             chip.ForeColor = UiTheme.TextSecondary;
             chip.Margin = new Padding(0, 0, 5, 0);
             chip.Click += (_, _) => _secondsInput.InnerBox.Text = sec.ToString();
@@ -150,7 +149,7 @@ internal sealed class TimerEditorDialog : Form
             Size = new Size(56, 18),
             TextAlign = ContentAlignment.MiddleRight,
             ForeColor = UiTheme.TextPrimary,
-            Font = new Font("Consolas", 9f, FontStyle.Bold)
+            Font = UiTheme.FontMonoBold
         };
 
         _volumeSlider = new SlimSlider
@@ -265,15 +264,8 @@ internal sealed class TimerEditorDialog : Form
 
         TextRenderer.DrawText(g, t.Name, Font, nameRect, nameColor,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-        TextRenderer.DrawText(g, meta, _monoFont, metaRect, metaColor,
+        TextRenderer.DrawText(g, meta, UiTheme.FontMono, metaRect, metaColor,
             TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing)
-            _monoFont.Dispose();
-        base.Dispose(disposing);
     }
 
     private static Label MakeFieldLabel(string text, int x, int y) => new()
@@ -282,7 +274,7 @@ internal sealed class TimerEditorDialog : Form
         Location = new Point(x, y),
         AutoSize = true,
         ForeColor = UiTheme.TextSecondary,
-        Font = new Font("Microsoft JhengHei UI", 8.5f)
+        Font = UiTheme.FontUi
     };
 
     private static PillButton MakePill(string text, int w, int h, Color fill, Color border) => new()
@@ -292,7 +284,7 @@ internal sealed class TimerEditorDialog : Form
         FillColor = fill,
         BorderColor = border,
         CornerRadius = 6,
-        Font = new Font("Microsoft JhengHei UI", 8.5f)
+        Font = UiTheme.FontUi
     };
 
     private void RefreshList(int selectIndex)

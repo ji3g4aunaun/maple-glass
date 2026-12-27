@@ -39,6 +39,18 @@ internal static class UiTheme
     public static readonly Color DotNetflix = Color.FromArgb(229, 9, 20);
     public static readonly Color DotEbook = Color.FromArgb(245, 158, 11);
 
+    // Shared process-lifetime fonts & menu renderer eliminate repeated GDI HFONT allocations/leaks.
+    public static readonly Font FontUi = new("Microsoft JhengHei UI", 8.5f);
+    public static readonly Font FontUiBold = new("Microsoft JhengHei UI", 8.5f, FontStyle.Bold);
+    public static readonly Font FontDialog = new("Microsoft JhengHei UI", 9f);
+    public static readonly Font FontSmall = new("Microsoft JhengHei UI", 8.2f);
+    public static readonly Font FontSmallBold = new("Microsoft JhengHei UI", 8.2f, FontStyle.Bold);
+    public static readonly Font FontBadge = new("Microsoft JhengHei UI", 8f, FontStyle.Bold);
+    public static readonly Font FontNavArrow = new("Segoe UI", 11f);
+    public static readonly Font FontMono = new("Consolas", 8.5f);
+    public static readonly Font FontMonoBold = new("Consolas", 9f, FontStyle.Bold);
+    public static readonly DarkMenuRenderer MenuRenderer = new();
+
     public static GraphicsPath RoundedRect(Rectangle bounds, int radius)
     {
         int r = Math.Max(1, Math.Min(radius, Math.Min(bounds.Width, bounds.Height) / 2));
@@ -71,6 +83,8 @@ internal sealed class PillButton : Control
 {
     private bool _hovered;
     private bool _pressed;
+    private GraphicsPath? _cachedPath;
+    private int _cachedW, _cachedH, _cachedR;
 
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public Color FillColor { get; set; } = UiTheme.BgControl;
@@ -116,7 +130,9 @@ internal sealed class PillButton : Control
     {
         Size measured = TextRenderer.MeasureText(Text, Font, new Size(int.MaxValue, Height), TextFormatFlags.NoPadding);
         int dotExtra = DotColor.HasValue ? 12 : 0;
-        Width = Math.Max(MinimumSize.Width, measured.Width + 18 + dotExtra);
+        int target = Math.Max(MinimumSize.Width, measured.Width + 18 + dotExtra);
+        if (Width != target)
+            Width = target;
     }
 
     protected override void OnFontChanged(EventArgs e)
@@ -138,15 +154,27 @@ internal sealed class PillButton : Control
         base.OnMouseUp(e);
     }
 
+    private GraphicsPath GetBorderPath()
+    {
+        if (_cachedPath is null || _cachedW != Width || _cachedH != Height || _cachedR != CornerRadius)
+        {
+            _cachedPath?.Dispose();
+            _cachedPath = UiTheme.RoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), CornerRadius);
+            _cachedW = Width;
+            _cachedH = Height;
+            _cachedR = CornerRadius;
+        }
+        return _cachedPath;
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
 
-        var rect = new Rectangle(0, 0, Width - 1, Height - 1);
         Color bg = _pressed ? PressColor : (_hovered ? HoverColor : FillColor);
+        GraphicsPath path = GetBorderPath();
 
-        using GraphicsPath path = UiTheme.RoundedRect(rect, CornerRadius);
         if (bg.A > 0)
         {
             using var brush = new SolidBrush(bg);
@@ -176,6 +204,16 @@ internal sealed class PillButton : Control
             textRect,
             Enabled ? ForeColor : UiTheme.TextMuted,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _cachedPath?.Dispose();
+            _cachedPath = null;
+        }
+        base.Dispose(disposing);
     }
 }
 
@@ -325,6 +363,8 @@ internal sealed class RoundedInputBox : Panel
 {
     public TextBox InnerBox { get; }
     private bool _focused;
+    private GraphicsPath? _cachedPath;
+    private int _cachedW, _cachedH;
 
     public RoundedInputBox(string placeholder)
     {
@@ -353,12 +393,28 @@ internal sealed class RoundedInputBox : Panel
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
 
-        var rect = new Rectangle(0, 0, Width - 1, Height - 1);
-        using GraphicsPath path = UiTheme.RoundedRect(rect, 6);
+        if (_cachedPath is null || _cachedW != Width || _cachedH != Height)
+        {
+            _cachedPath?.Dispose();
+            _cachedPath = UiTheme.RoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), 6);
+            _cachedW = Width;
+            _cachedH = Height;
+        }
+
         using (var bg = new SolidBrush(UiTheme.BgInput))
-            g.FillPath(bg, path);
+            g.FillPath(bg, _cachedPath);
         using (var border = new Pen(_focused ? UiTheme.Accent : UiTheme.BorderSubtle, 1f))
-            g.DrawPath(border, path);
+            g.DrawPath(border, _cachedPath);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _cachedPath?.Dispose();
+            _cachedPath = null;
+        }
+        base.Dispose(disposing);
     }
 }
 
