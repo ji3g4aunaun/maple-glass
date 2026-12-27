@@ -203,6 +203,10 @@ public static partial class EbookReader
         return SupportedExtensions.Contains(ext);
     }
 
+    public static bool IsAcsmFile(string? path) =>
+        !string.IsNullOrWhiteSpace(path) &&
+        Path.GetExtension(path.Trim().Trim('"')).Equals(".acsm", StringComparison.OrdinalIgnoreCase);
+
     public static OpenedEbook OpenBook(string filePath, string? _unusedCacheRoot = null)
     {
         string fullPath = Path.GetFullPath(filePath.Trim().Trim('"'));
@@ -276,6 +280,19 @@ public static partial class EbookReader
 
         if (!entryMap.TryGetValue("META-INF/container.xml", out string? containerEntryName))
             throw new InvalidDataException("EPUB 缺少 META-INF/container.xml。");
+
+        // Detect content DRM (Adobe Adept / XML-Enc AES) while allowing harmless EPUB font obfuscation.
+        if (entryMap.TryGetValue("META-INF/encryption.xml", out string? encEntryName))
+        {
+            string encXml = ReadEntryText(archive.GetEntry(encEntryName)!);
+            if (encXml.Contains("ns.adobe.com/adept", StringComparison.OrdinalIgnoreCase) ||
+                encXml.Contains("xmlenc#aes", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new NotSupportedException(
+                    "此 EPUB 含有 DRM 數位版權加密保護，無法由第三方本機閱讀器直接開啟。\n\n" +
+                    "建議改從上方「書庫」直接開啟購買平台的官方網頁閱讀器（如博客來／誠品）登入閱讀。");
+            }
+        }
 
         string containerXml = ReadEntryText(archive.GetEntry(containerEntryName)!);
         Match rfMatch = RootfilePathRegex().Match(containerXml);

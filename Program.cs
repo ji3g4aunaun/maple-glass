@@ -74,6 +74,7 @@ internal static class Program
             Assert(AppSettings.NormalizeUrl("https://www.netflix.com/browse") == "https://www.netflix.com/browse", "full URL kept");
             Assert(AppSettings.NormalizeUrl("楓之谷 BGM")!.StartsWith("https://www.youtube.com/results?search_query="), "keyword searches YouTube");
             Assert(AppSettings.IsOAuthPopupUri("https://accounts.google.com/o/oauth2/auth"), "Google OAuth stays popup");
+            Assert(AppSettings.IsOAuthPopupUri("https://access.line.me/oauth2/v2.1/authorize"), "LINE OAuth stays popup");
             Assert(!AppSettings.IsOAuthPopupUri("https://www.youtube.com/watch?v=abc"), "YouTube watch absorbed in window");
 
             // 3. Settings JSON save/load roundtrip & corrupt fallback
@@ -293,6 +294,21 @@ internal static class Program
             try { EbookReader.OpenBook(evilEpub, cacheDir); }
             catch (InvalidDataException) { rejected = true; }
             Assert(rejected, "Zip-Slip EPUB rejected");
+
+            // D. DRM-encrypted EPUB detected with clear NotSupportedException (and .acsm recognized)
+            Assert(EbookReader.IsAcsmFile(@"D:\EBOOK\sample.acsm"), "ACSM extension detected");
+            string drmEpub = Path.Combine(tempRoot, "drm.epub");
+            using (ZipArchive zip = ZipFile.Open(drmEpub, ZipArchiveMode.Create))
+            {
+                AddZipText(zip, "META-INF/container.xml",
+                    """<?xml version="1.0"?><container version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>""");
+                AddZipText(zip, "META-INF/encryption.xml",
+                    """<encryption><EncryptedData><EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/></EncryptedData></encryption>""");
+            }
+            bool drmDetected = false;
+            try { EbookReader.OpenBook(drmEpub, cacheDir); }
+            catch (NotSupportedException) { drmDetected = true; }
+            Assert(drmDetected, "DRM-encrypted EPUB cleanly reported");
         }
         finally
         {

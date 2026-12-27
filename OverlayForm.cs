@@ -235,7 +235,7 @@ internal sealed class OverlayForm : Form
         var btnNf = MakeSitePill("Netflix", 62, UiTheme.DotNetflix, "開啟 Netflix");
         btnNf.Click += (_, _) => NavigateTo("https://www.netflix.com");
 
-        var btnBook = MakeSitePill("書庫", 52, UiTheme.DotEbook, "開啟本機電子書 (EPUB / PDF / TXT / MD) 或最近閱讀");
+        var btnBook = MakeSitePill("書庫", 52, UiTheme.DotEbook, "開啟本機電子書或線上書櫃（博客來 / 誠品）");
         btnBook.Click += (_, _) => ShowBookMenu(btnBook);
 
         leftNav.Controls.AddRange([
@@ -604,10 +604,18 @@ internal sealed class OverlayForm : Form
             return;
 
         string trimmed = rawInput.Trim().Trim('"');
-        if (Path.IsPathRooted(trimmed) && File.Exists(trimmed) && EbookReader.IsEbookFile(trimmed))
+        if (Path.IsPathRooted(trimmed) && File.Exists(trimmed))
         {
-            OpenEbookFile(trimmed);
-            return;
+            if (EbookReader.IsAcsmFile(trimmed))
+            {
+                ShowAcsmHelp(trimmed);
+                return;
+            }
+            if (EbookReader.IsEbookFile(trimmed))
+            {
+                OpenEbookFile(trimmed);
+                return;
+            }
         }
 
         string? normalized = AppSettings.NormalizeUrl(rawInput);
@@ -750,12 +758,6 @@ internal sealed class OverlayForm : Form
 
     private void ShowBookMenu(Control anchor)
     {
-        if (_settings.RecentBooks.Count == 0)
-        {
-            PromptOpenEbookFile();
-            return;
-        }
-
         var menu = new ContextMenuStrip
         {
             Renderer = UiTheme.MenuRenderer,
@@ -765,24 +767,56 @@ internal sealed class OverlayForm : Form
             Font = UiTheme.FontDialog
         };
         menu.Closed += (_, _) => BeginInvoke(menu.Dispose);
-        menu.Items.Add("開啟電子書檔案 (EPUB / PDF / TXT / MD)...", null, (_, _) => PromptOpenEbookFile());
+        menu.Items.Add("📂  開啟本機電子書 (EPUB / PDF / TXT / MD)...", null, (_, _) => PromptOpenEbookFile());
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("🌐  博客來電子書櫃 (viewer.books.com.tw)", null, (_, _) => NavigateTo("https://viewer.books.com.tw/"));
+        menu.Items.Add("🌐  誠品線上・我的電子書櫃 (eslite.com)", null, (_, _) => NavigateTo("https://www.eslite.com/"));
 
-        foreach (RecentBookEntry book in _settings.RecentBooks.ToList())
+        if (_settings.RecentBooks.Count > 0)
         {
-            string path = book.FilePath;
-            string label = string.IsNullOrWhiteSpace(book.Title) ? Path.GetFileName(path) : book.Title;
-            menu.Items.Add($"📖  {label}", null, (_, _) => OpenEbookFile(path));
+            menu.Items.Add(new ToolStripSeparator());
+            foreach (RecentBookEntry book in _settings.RecentBooks.ToList())
+            {
+                string path = book.FilePath;
+                string label = string.IsNullOrWhiteSpace(book.Title) ? Path.GetFileName(path) : book.Title;
+                menu.Items.Add($"📖  {label}", null, (_, _) => OpenEbookFile(path));
+            }
+
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("清除最近閱讀紀錄", null, (_, _) =>
+            {
+                _settings.RecentBooks.Clear();
+                _settings.Save();
+            });
         }
 
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("清除最近閱讀紀錄", null, (_, _) =>
-        {
-            _settings.RecentBooks.Clear();
-            _settings.Save();
-        });
-
         menu.Show(anchor, new Point(0, anchor.Height + 2));
+    }
+
+    private void ShowAcsmHelp(string acsmPath)
+    {
+        DialogResult result = MessageBox.Show(
+            "「.acsm」是 Adobe 數位版權下載憑證（不是電子書本體），無法直接在此開啟。\n\n" +
+            "建議方式：\n" +
+            "• 博客來 / 誠品 / Google Play 圖書等平台：點上方「書庫」直接開啟官方網頁閱讀器登入即可懸浮閱讀。\n" +
+            "• 若要兌換下載本機檔：請以系統預設的 Adobe Digital Editions 開啟此 .acsm 檔。\n\n" +
+            "要現在用系統預設程式開啟這個 .acsm 檔嗎？",
+            "MapleGlass - ACSM 憑證提示",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Information);
+
+        if (result == DialogResult.Yes)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo { FileName = acsmPath, UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"無法呼叫系統預設程式開啟（請確認已安裝 Adobe Digital Editions）：\n{ex.Message}",
+                    "MapleGlass", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
     }
 
     private void PromptOpenEbookFile()

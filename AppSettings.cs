@@ -56,6 +56,7 @@ public sealed class AppSettings
         "accounts.google.com",
         "accounts.youtube.com",
         "appleid.apple.com",
+        "access.line.me",
         "login.live.com",
         "login.microsoftonline.com",
         "www.facebook.com",
@@ -63,7 +64,11 @@ public sealed class AppSettings
         "id.gamer.com.tw",
         "auth.gamer.com.tw",
         "id.twitch.tv",
-        "passport.twitch.tv"
+        "passport.twitch.tv",
+        "cart.books.com.tw",
+        "login.books.com.tw",
+        "member.eslite.com",
+        "auth.eslite.com"
     };
 
     public static string AppDataDirectory =>

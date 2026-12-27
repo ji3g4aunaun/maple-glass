@@ -10,7 +10,7 @@
     <AssemblyName>MapleGlass</AssemblyName>
     <RootNamespace>MapleGlass</RootNamespace>
     <ApplicationIcon>assets\app.ico</ApplicationIcon>
-    <Version>1.3.0</Version>
+    <Version>1.3.1</Version>
     <Product>MapleGlass</Product>
     <Description>Minimalist always-on-top translucent web player, e-book reader, and skill timer overlay for MapleStory and Windows games.</Description>
     <Authors>Aun</Authors>
