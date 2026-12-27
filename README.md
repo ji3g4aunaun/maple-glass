@@ -35,7 +35,7 @@
 
 ## 主要特色
 
-- **原生 WebView2 影音播放**：內建快速切換 **YouTube、巴哈姆特動畫瘋、Netflix（支援 PlayReady / Widevine DRM 與持久登入）**，網址列可直接貼網址、拖放本機影片，或輸入關鍵字直接搜尋 YouTube。
+- **原生 WebView2 影音播放＋自訂書籤**：內建快速切換 **YouTube、巴哈姆特動畫瘋、Netflix（支援 PlayReady / Widevine DRM 與持久登入）**，網址列可直接貼網址、拖放本機影片或輸入關鍵字搜尋；右側 **`☆ / ★`** 可一鍵收藏任意喜歡的網站、右鍵自訂書籤名稱，點擊 **`書籤`** 快速開啟或移除。
 - **小窗內全螢幕**：點擊 YouTube / 動畫瘋 / Netflix 的全螢幕按鈕時，自動隱藏工具列並鋪滿懸浮小窗，不會蓋滿整個螢幕。
 - **真半透明＋滑鼠穿透鎖定**：透明度 `15%～100%` 自由調整（滑桿支援滾輪微調），鎖定後滑鼠直接穿過影片點到遊戲、不搶焦點；鎖定期間右上角會顯示不搶焦點的 **`解鎖` / `隱藏` 微鈕**，跳測謊機一鍵收起。
 - **極簡深色電子書閱讀器**：
@@ -74,7 +74,7 @@
 dotnet build -c Release
 .\bin\Release\net10.0-windows\MapleGlass.exe --self-check
 
-# 發佈獨立執行檔並打包 Windows 安裝程式 (dist\MapleGlass-Setup-1.2.0.exe)
+# 發佈獨立執行檔並打包 Windows 安裝程式 (dist\MapleGlass-Setup-1.3.0.exe)
 dotnet publish -c Release -r win-x64 --self-contained true -o publish\win-x64
 iscc installer\MapleGlass.iss
 ```

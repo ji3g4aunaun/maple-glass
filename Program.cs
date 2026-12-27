@@ -88,7 +88,8 @@ internal static class Program
                     SoundVolume = 35,
                     LastUrl = "https://ani.gamer.com.tw/",
                     MiniMode = true,
-                    Timers = [new SkillTimerConfig { Name = "測試噴泉", DurationSeconds = 60, AutoLoop = true, Enabled = true }]
+                    Timers = [new SkillTimerConfig { Name = "測試噴泉", DurationSeconds = 60, AutoLoop = true, Enabled = true }],
+                    Bookmarks = [new BookmarkEntry { Title = "巴哈場外", Url = "https://forum.gamer.com.tw/" }]
                 };
                 saved.Save(settingsPath);
                 AppSettings reloaded = AppSettings.Load(settingsPath);
@@ -97,6 +98,7 @@ internal static class Program
                 Assert(reloaded.LastUrl == "https://ani.gamer.com.tw/", "reloaded url");
                 Assert(reloaded.MiniMode, "reloaded miniMode");
                 Assert(reloaded.Timers.Count == 1 && reloaded.Timers[0].Name == "測試噴泉", "reloaded timers");
+                Assert(reloaded.Bookmarks.Count == 1 && reloaded.Bookmarks[0].Title == "巴哈場外", "reloaded bookmarks");
 
                 File.WriteAllText(settingsPath, "{not valid json");
                 AppSettings fallback = AppSettings.Load(settingsPath);
@@ -181,6 +183,16 @@ internal static class Program
             Assert(!HotkeySpec.TryParse("A", out _), "bare letter rejected as unsafe global hotkey");
             Assert(HotkeySpec.TryParse("None", out HotkeySpec hkNone) && hkNone.IsEmpty, "None disables binding");
             Assert(HotkeySpec.FromKeyData(Keys.Control | Keys.Alt | Keys.L).ToDisplayString() == "Ctrl+Alt+L", "FromKeyData capture");
+
+            // 10b. Bookmarks add / duplicate / trailing-slash / toggle / persist roundtrip
+            var bmSettings = new AppSettings();
+            Assert(!AppSettings.IsBookmarkableUrl("https://ebook.local/__reader.html"), "internal ebook host not bookmarkable");
+            Assert(bmSettings.ToggleBookmark("Twitch 實況", "https://www.twitch.tv/"), "add bookmark returns true");
+            Assert(bmSettings.IsBookmarked("https://www.twitch.tv"), "trailing-slash normalized match");
+            bmSettings.UpsertBookmark("Twitch 改名", "https://www.twitch.tv");
+            Assert(bmSettings.Bookmarks.Count == 1 && bmSettings.Bookmarks[0].Title == "Twitch 改名", "upsert deduplicates");
+            Assert(!bmSettings.ToggleBookmark("Twitch", "https://www.twitch.tv/"), "toggle removes existing bookmark");
+            Assert(!bmSettings.IsBookmarked("https://www.twitch.tv/"), "removed bookmark no longer matched");
 
             // 11. Full UI form & dialog construction smoke check (verifies TrimMode=full safety)
             using (var main = new OverlayForm())

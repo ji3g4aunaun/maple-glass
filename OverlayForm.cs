@@ -33,6 +33,8 @@ internal sealed class OverlayForm : Form
     private readonly PillButton _btnMini;
     private readonly PillButton _btnTimers;
     private readonly PillButton _btnHide;
+    private readonly PillButton _btnStar;
+    private readonly PillButton _btnBookmarks;
     private readonly PillButton _btnToggleAllTimers;
     private readonly PillButton _btnSound;
     private readonly SlimSlider _volumeSlider;
@@ -72,7 +74,7 @@ internal sealed class OverlayForm : Form
         StartPosition = FormStartPosition.Manual;
         TopMost = true;
         DoubleBuffered = true;
-        MinimumSize = new Size(468, 220);
+        MinimumSize = new Size(500, 220);
         Padding = new Padding(BorderThickness);
         BackColor = _currentBorderColor;
         ForeColor = UiTheme.TextPrimary;
@@ -258,12 +260,37 @@ internal sealed class OverlayForm : Form
         var urlWrap = new Panel
         {
             Dock = DockStyle.Fill,
-            Padding = new Padding(6, 0, 0, 0),
+            Padding = new Padding(6, 0, 4, 0),
             BackColor = Color.Transparent
         };
         urlWrap.Controls.Add(_urlInput);
 
+        var rightNav = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Right,
+            AutoSize = true,
+            WrapContents = false,
+            BackColor = Color.Transparent,
+            Margin = Padding.Empty
+        };
+
+        _btnStar = MakeGhostPill("☆", 26, "左鍵一鍵加入／移除書籤，右鍵自訂名稱加入");
+        _btnStar.MouseUp += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Right)
+                PromptCustomBookmark();
+            else if (e.Button == MouseButtons.Left)
+                ToggleCurrentPageBookmark();
+        };
+
+        _btnBookmarks = MakeToolbarPill("書籤", 42, "開啟我的書籤清單");
+        _btnBookmarks.Margin = Padding.Empty;
+        _btnBookmarks.Click += (_, _) => ShowBookmarksMenu(_btnBookmarks);
+
+        rightNav.Controls.AddRange([_btnStar, _btnBookmarks]);
+
         _navRow.Controls.Add(urlWrap);
+        _navRow.Controls.Add(rightNav);
         _navRow.Controls.Add(leftNav);
 
         _headerContainer.Controls.Add(UiTheme.MakeHairlineHorizontal());
@@ -401,6 +428,7 @@ internal sealed class OverlayForm : Form
         _lockBadge.HideToggleRequested += (_, _) => ToggleHidden();
 
         SyncSoundControls();
+        SyncBookmarkStar();
         RebuildTimerPills();
         ApplyUiVisibility();
 
@@ -525,6 +553,7 @@ internal sealed class OverlayForm : Form
                         _urlInput.InnerBox.Text = url;
                     _settings.LastUrl = url;
                 }
+                SyncBookmarkStar();
             };
 
             core.NewWindowRequested += (_, e) =>
@@ -589,6 +618,134 @@ internal sealed class OverlayForm : Form
         _settings.LastUrl = normalized;
         if (_webView.CoreWebView2 is not null)
             _webView.CoreWebView2.Navigate(normalized);
+        SyncBookmarkStar();
+    }
+
+    private string? GetCurrentWebUrl()
+    {
+        string? src = _webView.CoreWebView2?.Source;
+        if (AppSettings.IsBookmarkableUrl(src))
+            return src;
+
+        string? normalized = AppSettings.NormalizeUrl(_urlInput.InnerBox.Text);
+        return AppSettings.IsBookmarkableUrl(normalized) ? normalized : null;
+    }
+
+    private string GetCurrentPageTitle(string url)
+    {
+        string? docTitle = _webView.CoreWebView2?.DocumentTitle;
+        return string.IsNullOrWhiteSpace(docTitle) ? AppSettings.DeriveTitleFromUrl(url) : docTitle.Trim();
+    }
+
+    private void SyncBookmarkStar()
+    {
+        string? url = GetCurrentWebUrl();
+        bool saved = _settings.IsBookmarked(url);
+        _btnStar.Text = saved ? "★" : "☆";
+        _btnStar.ForeColor = saved ? UiTheme.AccentAmber : UiTheme.TextSecondary;
+        _btnStar.Invalidate();
+        _toolTip.SetToolTip(_btnStar, saved
+            ? "已加入書籤（左鍵移除／右鍵編輯名稱）"
+            : "加入書籤（左鍵一鍵收藏／右鍵自訂名稱）");
+    }
+
+    private void ToggleCurrentPageBookmark()
+    {
+        string? url = GetCurrentWebUrl();
+        if (url is null)
+            return;
+
+        _settings.ToggleBookmark(GetCurrentPageTitle(url), url);
+        _settings.Save();
+        SyncBookmarkStar();
+    }
+
+    private void ShowBookmarksMenu(Control anchor)
+    {
+        var menu = new ContextMenuStrip
+        {
+            Renderer = UiTheme.MenuRenderer,
+            BackColor = UiTheme.BgSurface,
+            ForeColor = UiTheme.TextPrimary,
+            ShowImageMargin = false,
+            Font = UiTheme.FontDialog
+        };
+        menu.Closed += (_, _) => BeginInvoke(menu.Dispose);
+
+        string? curUrl = GetCurrentWebUrl();
+        string addLabel = curUrl is not null && _settings.IsBookmarked(curUrl)
+            ? "★ 編輯目前頁面書籤..."
+            : "☆ 自訂名稱加入書籤...";
+        menu.Items.Add(addLabel, null, (_, _) => PromptCustomBookmark());
+        menu.Items.Add(new ToolStripSeparator());
+
+        if (_settings.Bookmarks.Count == 0)
+        {
+            menu.Items.Add(new ToolStripMenuItem("尚未加入任何書籤（點網址列旁 ☆ 即可收藏）") { Enabled = false });
+        }
+        else
+        {
+            foreach (BookmarkEntry bm in _settings.Bookmarks.ToList())
+            {
+                string url = bm.Url;
+                string title = bm.Title.Length > 32 ? bm.Title[..32] + "…" : bm.Title;
+                menu.Items.Add($"★  {title}", null, (_, _) => NavigateTo(url));
+            }
+
+            menu.Items.Add(new ToolStripSeparator());
+            var removeSub = new ToolStripMenuItem("移除書籤");
+            if (removeSub.DropDown is ToolStripDropDownMenu subDrop)
+                subDrop.ShowImageMargin = false;
+            foreach (BookmarkEntry bm in _settings.Bookmarks.ToList())
+            {
+                string url = bm.Url;
+                string title = bm.Title.Length > 28 ? bm.Title[..28] + "…" : bm.Title;
+                removeSub.DropDownItems.Add($"✕  {title}", null, (_, _) =>
+                {
+                    _settings.RemoveBookmark(url);
+                    _settings.Save();
+                    SyncBookmarkStar();
+                });
+            }
+            menu.Items.Add(removeSub);
+        }
+
+        menu.Show(anchor, new Point(anchor.Width - menu.PreferredSize.Width, anchor.Height + 2));
+    }
+
+    private void PromptCustomBookmark()
+    {
+        bool wasLocked = _clickThrough;
+        if (wasLocked)
+            ToggleClickThrough();
+
+        string defaultUrl = GetCurrentWebUrl() ?? _settings.LastUrl;
+        string defaultTitle = _settings.Bookmarks
+            .FirstOrDefault(b => string.Equals(b.Url.TrimEnd('/'), defaultUrl.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
+            ?.Title ?? GetCurrentPageTitle(defaultUrl);
+
+        _inModalDialog = true;
+        try
+        {
+            using var dlg = new BookmarkDialog(defaultTitle, defaultUrl);
+            if (dlg.ShowDialog(this) == DialogResult.OK)
+            {
+                string? normalized = AppSettings.NormalizeUrl(dlg.BookmarkUrl);
+                if (normalized is not null && AppSettings.IsBookmarkableUrl(normalized))
+                {
+                    _settings.UpsertBookmark(dlg.BookmarkTitle, normalized);
+                    _settings.Save();
+                    SyncBookmarkStar();
+                }
+            }
+        }
+        finally
+        {
+            _inModalDialog = false;
+        }
+
+        if (wasLocked)
+            ToggleClickThrough();
     }
 
     private void ShowBookMenu(Control anchor)
@@ -1392,5 +1549,74 @@ internal sealed class OverlayForm : Form
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
         _toolTip.Dispose();
+    }
+
+    private sealed class BookmarkDialog : Form
+    {
+        private readonly RoundedInputBox _titleBox;
+        private readonly RoundedInputBox _urlBox;
+
+        public string BookmarkTitle => _titleBox.InnerBox.Text.Trim();
+        public string BookmarkUrl => _urlBox.InnerBox.Text.Trim();
+
+        public BookmarkDialog(string initialTitle, string initialUrl)
+        {
+            Text = "加入書籤";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterParent;
+            TopMost = true;
+            ClientSize = new Size(380, 174);
+            BackColor = UiTheme.BgBase;
+            ForeColor = UiTheme.TextPrimary;
+            Font = UiTheme.FontDialog;
+
+            var lblTitle = new Label { Text = "書籤名稱", Location = new Point(16, 14), AutoSize = true, ForeColor = UiTheme.TextSecondary, Font = UiTheme.FontUi };
+            _titleBox = new RoundedInputBox("例如：Twitch 實況、巴哈場外") { Location = new Point(16, 34), Size = new Size(348, 28), BackColor = UiTheme.BgBase };
+            _titleBox.InnerBox.Text = initialTitle;
+
+            var lblUrl = new Label { Text = "網址", Location = new Point(16, 70), AutoSize = true, ForeColor = UiTheme.TextSecondary, Font = UiTheme.FontUi };
+            _urlBox = new RoundedInputBox("https://...") { Location = new Point(16, 90), Size = new Size(348, 28), BackColor = UiTheme.BgBase };
+            _urlBox.InnerBox.Text = initialUrl;
+
+            var btnCancel = new PillButton
+            {
+                Text = "取消",
+                Location = new Point(220, 130),
+                Size = new Size(68, 30),
+                CornerRadius = 6,
+                FillColor = UiTheme.BgControl,
+                BorderColor = UiTheme.BorderSubtle
+            };
+            btnCancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
+
+            var btnOk = new PillButton
+            {
+                Text = "儲存",
+                Location = new Point(294, 130),
+                Size = new Size(70, 30),
+                CornerRadius = 6,
+                FillColor = UiTheme.Accent,
+                HoverColor = Color.FromArgb(75, 145, 250),
+                PressColor = Color.FromArgb(45, 110, 220),
+                BorderColor = Color.Transparent
+            };
+            btnOk.Click += (_, _) => { DialogResult = DialogResult.OK; Close(); };
+
+            Controls.AddRange([lblTitle, _titleBox, lblUrl, _urlBox, btnCancel, btnOk]);
+            KeyPreview = true;
+            KeyDown += (_, e) =>
+            {
+                if (e.KeyCode == Keys.Escape) { DialogResult = DialogResult.Cancel; Close(); }
+                else if (e.KeyCode == Keys.Enter) { DialogResult = DialogResult.OK; Close(); }
+            };
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Win32.ApplyModernWindowFrame(Handle, rounded: true);
+        }
     }
 }

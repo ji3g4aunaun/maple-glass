@@ -17,6 +17,12 @@ public sealed class RecentBookEntry
     public string FilePath { get; set; } = "";
 }
 
+public sealed class BookmarkEntry
+{
+    public string Title { get; set; } = "";
+    public string Url { get; set; } = "";
+}
+
 [JsonSourceGenerationOptions(WriteIndented = true, PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(AppSettings))]
 [JsonSerializable(typeof(List<EbookChapterDto>))]
@@ -42,6 +48,7 @@ public sealed class AppSettings
     public bool KeepFullscreenInWindow { get; set; } = true;
     public List<SkillTimerConfig> Timers { get; set; } = CreateDefaultTimers();
     public List<RecentBookEntry> RecentBooks { get; set; } = [];
+    public List<BookmarkEntry> Bookmarks { get; set; } = [];
     public Dictionary<string, string> Hotkeys { get; set; } = HotkeyCatalog.CreateDefaults();
 
     private static readonly HashSet<string> OAuthPopupHosts = new(StringComparer.OrdinalIgnoreCase)
@@ -139,6 +146,17 @@ public sealed class AppSettings
             .Take(8)
             .ToList();
 
+        Bookmarks ??= [];
+        Bookmarks = Bookmarks
+            .Where(b => !string.IsNullOrWhiteSpace(b.Url))
+            .Select(b => new BookmarkEntry
+            {
+                Title = string.IsNullOrWhiteSpace(b.Title) ? DeriveTitleFromUrl(b.Url) : b.Title.Trim(),
+                Url = b.Url.Trim()
+            })
+            .Take(50)
+            .ToList();
+
         Dictionary<string, string> sanitizedHotkeys = HotkeyCatalog.CreateDefaults();
         if (Hotkeys is not null)
         {
@@ -194,5 +212,76 @@ public sealed class AppSettings
         RecentBooks.Insert(0, new RecentBookEntry { Title = title, FilePath = full });
         if (RecentBooks.Count > 8)
             RecentBooks.RemoveRange(8, RecentBooks.Count - 8);
+    }
+
+    public static bool IsBookmarkableUrl(string? url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
+            return false;
+        if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
+            return false;
+        return !uri.Host.Equals(EbookReader.VirtualHostName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public bool IsBookmarked(string? url)
+    {
+        string? key = CanonicalBookmarkKey(url);
+        if (key is null) return false;
+        for (int i = 0; i < Bookmarks.Count; i++)
+            if (string.Equals(CanonicalBookmarkKey(Bookmarks[i].Url), key, StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
+    }
+
+    public bool ToggleBookmark(string? title, string? url)
+    {
+        if (!IsBookmarkableUrl(url))
+            return false;
+
+        string cleanUrl = url!.Trim();
+        string? key = CanonicalBookmarkKey(cleanUrl);
+        int idx = Bookmarks.FindIndex(b => string.Equals(CanonicalBookmarkKey(b.Url), key, StringComparison.OrdinalIgnoreCase));
+        if (idx >= 0)
+        {
+            Bookmarks.RemoveAt(idx);
+            return false;
+        }
+
+        UpsertBookmark(title, cleanUrl);
+        return true;
+    }
+
+    public void UpsertBookmark(string? title, string url)
+    {
+        if (!IsBookmarkableUrl(url))
+            return;
+
+        string cleanUrl = url.Trim();
+        string cleanTitle = string.IsNullOrWhiteSpace(title) ? DeriveTitleFromUrl(cleanUrl) : title.Trim();
+        string? key = CanonicalBookmarkKey(cleanUrl);
+        Bookmarks.RemoveAll(b => string.Equals(CanonicalBookmarkKey(b.Url), key, StringComparison.OrdinalIgnoreCase));
+        Bookmarks.Insert(0, new BookmarkEntry { Title = cleanTitle, Url = cleanUrl });
+        if (Bookmarks.Count > 50)
+            Bookmarks.RemoveRange(50, Bookmarks.Count - 50);
+    }
+
+    public bool RemoveBookmark(string? url)
+    {
+        string? key = CanonicalBookmarkKey(url);
+        if (key is null) return false;
+        return Bookmarks.RemoveAll(b => string.Equals(CanonicalBookmarkKey(b.Url), key, StringComparison.OrdinalIgnoreCase)) > 0;
+    }
+
+    private static string? CanonicalBookmarkKey(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return null;
+        return url.Trim().TrimEnd('/');
+    }
+
+    public static string DeriveTitleFromUrl(string url)
+    {
+        if (Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) && !string.IsNullOrWhiteSpace(uri.Host))
+            return uri.Host.StartsWith("www.", StringComparison.OrdinalIgnoreCase) ? uri.Host[4..] : uri.Host;
+        return url;
     }
 }
