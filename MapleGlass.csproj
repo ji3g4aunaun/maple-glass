@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <AssemblyName>MapleGlass</AssemblyName>
+    <RootNamespace>MapleGlass</RootNamespace>
+    <ApplicationIcon>assets\app.ico</ApplicationIcon>
+    <Version>1.1.0</Version>
+    <Product>MapleGlass</Product>
+    <Description>Minimalist always-on-top translucent web player, e-book reader, and skill timer overlay for MapleStory and Windows games.</Description>
+    <Authors>Aun</Authors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="assets\app.ico" LogicalName="MapleGlass.app.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4443.33" />
+  </ItemGroup>
+
+</Project>
